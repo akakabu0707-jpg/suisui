@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! すいすい：軽くて滑らかなファイラー。
+mod claim;
 mod files;
 mod look;
 mod ops;
@@ -78,6 +79,7 @@ struct App {
     stale: bool,
     watched: Arc<std::sync::Mutex<PathBuf>>,
     window: isize,
+    settings: bool,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     wake: Wake,
@@ -169,6 +171,14 @@ impl App {
             v.selection.bg_fill = k.pick;
             v.selection.stroke = Stroke::new(1.0, k.text);
             v.text_cursor.stroke = Stroke::new(2.0, k.main);
+            // ボタンの色も、すいすいの色にそろえる
+            for (w, c) in [(&mut v.widgets.inactive, k.hover), (&mut v.widgets.hovered, k.pick), (&mut v.widgets.active, k.pick), (&mut v.widgets.open, k.pick)] {
+                (w.weak_bg_fill, w.bg_fill) = (c, c);
+                w.corner_radius = egui::CornerRadius::same(8);
+                w.bg_stroke = Stroke::NONE;
+                w.fg_stroke = Stroke::new(1.0, k.text);
+            }
+            v.widgets.inactive.weak_bg_fill = if t == egui::Theme::Dark { k.line } else { k.hover };
             cc.egui_ctx.set_visuals_of(t, v);
         }
         cc.egui_ctx.all_styles_mut(|s| {
@@ -192,7 +202,14 @@ impl App {
                 places.push((n, p));
             }
         }
-        let start = std::env::args_os().nth(1).map(PathBuf::from).filter(|p| p.is_dir()).and_then(|p| std::path::absolute(p).ok()).unwrap_or(home);
+        // 渡された場所を開く。ファイルなら、その場所を開いて選んでおく
+        let given = std::env::args_os().skip(1).map(PathBuf::from).filter(|p| p.exists()).find_map(|p| std::path::absolute(p).ok());
+        let pick = given.clone().filter(|p| !p.is_dir());
+        let start = match given {
+            Some(p) if p.is_dir() => p,
+            Some(p) => p.parent().map_or(home, Path::to_path_buf),
+            None => home,
+        };
         // つながっていないネットワークドライブは返事が遅いことがある
         let (t, w) = (tx.clone(), wake.clone());
         std::thread::spawn(move || {
@@ -226,6 +243,7 @@ impl App {
             stale: false,
             watched,
             window,
+            settings: false,
             tx,
             rx,
             wake,
@@ -267,6 +285,7 @@ impl App {
             rows: Rect::ZERO,
             title: String::new(),
         };
+        a.next = pick.into_iter().collect();
         a.ask(start);
         a
     }
@@ -823,6 +842,17 @@ impl App {
         self.zones.extend(zones);
         // いちばん下に、版とアップデート
         let low = Rect::from_min_size(pos2(r.left() + 10.0, r.bottom() - 40.0), vec2(r.width() - 20.0, 30.0));
+        let set = low.translate(vec2(0.0, -32.0));
+        if y < set.top() - 6.0 {
+            let resp = ui.interact(set, ui.scope_id().with("settings"), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(set, 9.0, k.raise);
+            }
+            ui.painter().text(pos2(set.left() + 14.0, set.center().y), Align2::LEFT_CENTER, "設定", plain(13.5), if resp.hovered() { k.text } else { k.soft });
+            if resp.clicked() {
+                self.settings = true;
+            }
+        }
         if y < low.top() - 6.0 {
             let up = shell::updater();
             let resp = ui.interact(low, ui.scope_id().with("update"), if up.is_some() { Sense::click() } else { Sense::hover() });
@@ -1365,7 +1395,7 @@ impl App {
         }
         if let Some((items, to)) = self.asking.clone() {
             let mut act = 0;
-            let m = egui::Modal::new(egui::Id::unique("asking")).show(&ctx, |ui| {
+            let m = Self::modal("asking", k).show(&ctx, |ui| {
                 ui.set_width(380.0);
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new(if items.len() == 1 { format!("「{}」を", name(&items[0])) } else { format!("{}個を", items.len()) }).font(bold(15.0)));
@@ -1393,6 +1423,49 @@ impl App {
             }
         }
         busy
+    }
+
+    fn modal(id: &'static str, k: &Colors) -> egui::Modal {
+        egui::Modal::new(egui::Id::unique(id)).frame(egui::Frame::new().fill(k.raise).stroke(Stroke::new(1.0, k.line)).corner_radius(16.0).inner_margin(24.0).shadow(egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(100) }))
+    }
+    fn options(&mut self, ctx: &egui::Context, k: &Colors) {
+        if !self.settings {
+            return;
+        }
+        let m = Self::modal("options", k).show(ctx, |ui| {
+            ui.set_width(430.0);
+            ui.label(egui::RichText::new("設定").font(bold(18.0)));
+            ui.add_space(16.0);
+            for (w, name, about) in [
+                (claim::What::Keys, "Windowsキー+Eで、すいすいを開く", "エクスプローラーの代わりに開きます"),
+                (claim::What::Folders, "ほかのアプリの「フォルダーを開く」も、すいすいで", "デスクトップのフォルダーも含みます。「ファイルの場所を表示」のように、ファイルを選んだ状態で開くものは、エクスプローラーのままです"),
+            ] {
+                let on = claim::on(w);
+                let text = |s: &str, f: FontId, c: Color32, w: f32| ui.painter().layout(s.into(), f, c, w);
+                let (g, h) = (text(name, plain(14.5), k.text, 350.0), text(about, plain(12.5), k.soft, 350.0));
+                let (r, resp) = ui.allocate_exact_size(vec2(430.0, g.size().y + h.size().y + 6.0), Sense::click());
+                let t = ui.ctx().animate_bool_with_time(resp.id, on, 0.16);
+                let p = ui.painter();
+                let sw = Rect::from_min_size(pos2(r.right() - 46.0, r.top()), vec2(44.0, 24.0));
+                p.rect_filled(sw, 12.0, k.line.lerp_to_gamma(k.main, t));
+                p.circle_filled(pos2(sw.left() + 12.0 + 20.0 * t, sw.center().y), 9.0, if resp.hovered() { Color32::WHITE } else { Color32::from_gray(238) });
+                let y = g.size().y + 6.0;
+                p.galley(r.min, g, k.text);
+                p.galley(r.min + vec2(0.0, y), h, k.soft);
+                if resp.clicked() {
+                    let ok = claim::set(w, !on);
+                    let text = if !ok { "変えられませんでした。元のままです" } else if on { "エクスプローラーに戻しました" } else { "すいすいで開くようにしました" };
+                    self.toast = Some(Toast { text: text.into(), bad: !ok, undo: false, at: Instant::now() });
+                }
+                ui.add_space(18.0);
+            }
+            ui.label(egui::RichText::new("オフにすれば、すぐ元に戻ります。すいすいが落ちたときも、自動で元に戻します。").font(plain(12.5)).color(k.soft));
+            ui.add_space(14.0);
+            ui.add(egui::Button::new("閉じる").min_size(vec2(92.0, 32.0))).clicked()
+        });
+        if m.inner || m.should_close() {
+            self.settings = false;
+        }
     }
 
     /// 下に出る短い知らせ
@@ -1559,7 +1632,7 @@ impl eframe::App for App {
         self.receive(&ctx);
         let typing = ctx.egui_wants_keyboard_input();
         let menu = egui::Popup::is_any_open(&ctx);
-        if !menu && self.edit.is_none() {
+        if !menu && self.edit.is_none() && !self.settings {
             self.keys(&ctx, typing);
         }
         // 名前を打っているときや、つかんでいるときは、読み直しを待つ
@@ -1579,6 +1652,7 @@ impl eframe::App for App {
         self.foot(ui, foot, &k);
         self.toast(ui, main, &k);
         busy |= self.drops(ui, full, &k);
+        self.options(&ctx, &k);
         busy |= self.peek(ui, full, &k, dt);
         if busy {
             ctx.request_repaint();
@@ -1594,10 +1668,25 @@ impl eframe::App for App {
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--updated") {
-        std::thread::spawn(shell::shortcut);
+    let has = |s: &str| std::env::args().any(|a| a == s);
+    if has("--give-back") {
+        claim::give_back();
+        return;
     }
-    std::panic::set_hook(Box::new(|i| sys::alert(&format!("問題が起きたので終了します。進んでいた作業があれば、途中で止まっているかもしれません。\n\n{i}"))));
+    if has("--take") {
+        claim::set(claim::What::Keys, true);
+        claim::set(claim::What::Folders, true);
+        return;
+    }
+    if has("--updated") {
+        std::thread::spawn(|| {
+            shell::shortcut();
+            claim::renew();
+        });
+    }
+    // すいすいが動かないのにフォルダーを引き受けたままだと困るので、何かあったらエクスプローラーに返す
+    let back = || if claim::give_back() { "\n\nフォルダーは、エクスプローラーで開くように戻しました。" } else { "" };
+    std::panic::set_hook(Box::new(move |i| sys::alert(&format!("問題が起きたので終了します。進んでいた作業があれば、途中で止まっているかもしれません。{}\n\n{i}", back()))));
     let icon = image::load_from_memory(include_bytes!("../res/icon.png")).ok().map(|i| {
         let i = i.into_rgba8();
         egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() }
@@ -1608,7 +1697,7 @@ fn main() {
     }
     let o = eframe::NativeOptions { viewport: v, centered: true, ..Default::default() };
     if let Err(e) = eframe::run_native("suisui", o, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
-        sys::alert(&format!("画面を用意できませんでした。グラフィックドライバーが古いのかもしれません。\n\n{e}"));
+        sys::alert(&format!("画面を用意できませんでした。グラフィックドライバーが古いのかもしれません。{}\n\n{e}", back()));
     }
     // 窓を閉じても、コピーなどが途中なら最後まで終わらせる（進み具合の窓はWindowsが出している）
     while ops::busy() {

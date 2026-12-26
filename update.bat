@@ -24,6 +24,7 @@ if exist "%TO%\suisui.exe" move /y "%TO%\suisui.exe" "%TO%\suisui-old.exe" >nul
 if exist "%TO%\suisui.exe" goto nocopy
 copy /y "build\release\suisui.exe" "%TO%\suisui.exe" >nul
 if errorlevel 1 goto nocopy
+copy /y restore.bat "%TO%\restore.bat" >nul
 start "" "%TO%\suisui.exe" --updated
 echo.
 echo  できました。新しいすいすいを開きます。前から開いている窓は閉じてください。
