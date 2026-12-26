@@ -132,8 +132,41 @@ fn work(desk: Arc<(Mutex<Desk>, Condvar)>, tx: Sender<Msg>, wake: Wake) {
 
 /// .blend の頭のほうにある見本（TEST という区切りの中の、下から上への絵）
 fn blend(p: &Path) -> Option<Pic> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(p).ok()?;
+    use std::io::Read;
+    let mut f = std::io::BufReader::new(std::fs::File::open(p).ok()?);
+    let mut m = [0u8; 4];
+    f.read_exact(&mut m).ok()?;
+    let f = std::io::Cursor::new(m).chain(f);
+    if m == [0x28, 0xb5, 0x2f, 0xfd] {
+        // 「圧縮して保存」したもの。見本は頭のほうにあるので、全部はほどかない
+        blend_in(&mut Zstd { from: Some(f), now: None })
+    } else {
+        blend_in(&mut { f })
+    }
+}
+/// 圧縮された .blend は、短く区切った zstd がいくつも並んでいる
+struct Zstd<R: std::io::Read> {
+    from: Option<R>,
+    now: Option<ruzstd::decoding::StreamingDecoder<R, ruzstd::decoding::FrameDecoder>>,
+}
+impl<R: std::io::Read> std::io::Read for Zstd<R> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.now.is_none() {
+                let Some(r) = self.from.take() else { return Ok(0) };
+                self.now = Some(ruzstd::decoding::StreamingDecoder::new(r).map_err(std::io::Error::other)?);
+            }
+            let n = self.now.as_mut().unwrap().read(b)?;
+            if n > 0 || b.is_empty() {
+                return Ok(n);
+            }
+            self.from = self.now.take().map(|d| d.into_inner());
+        }
+    }
+}
+fn blend_in(f: &mut dyn std::io::Read) -> Option<Pic> {
+    use std::io::Read;
+    let skip = |f: &mut dyn Read, n: u64| (n < 64 << 20 && std::io::copy(&mut f.take(n), &mut std::io::sink()).is_ok_and(|m| m == n)).then_some(());
     let mut h = [0u8; 12];
     f.read_exact(&mut h).ok()?;
     if &h[..7] != b"BLENDER" {
@@ -143,7 +176,7 @@ fn blend(p: &Path) -> Option<Pic> {
     let new = h[7].is_ascii_digit();
     let wide = new || h[7] == b'-';
     if new {
-        f.seek(SeekFrom::Start(std::str::from_utf8(&h[7..9]).ok()?.parse().ok()?)).ok()?;
+        skip(f, std::str::from_utf8(&h[7..9]).ok()?.parse::<u64>().ok()?.checked_sub(12)?)?;
     } else if h[8] != b'v' {
         return None;
     }
@@ -170,7 +203,7 @@ fn blend(p: &Path) -> Option<Pic> {
                 return Some((w, h, out));
             }
             b"ENDB" | b"DNA1" | b"DATA" => return None,
-            _ => f.seek(SeekFrom::Current(i64::try_from(len).ok()?)).ok()?,
+            _ => skip(f, len)?,
         };
     }
     None
@@ -265,9 +298,13 @@ mod tests {
         let new = |code: &[u8; 4], b: &[u8]| [&code[..], &[0; 12], &(b.len() as u64).to_le_bytes(), &[0; 8], b].concat();
         for (n, f) in [("old.blend", [&b"BLENDER-v402"[..], &old(b"REND", &[0; 72]), &old(b"TEST", &body)].concat()), ("new.blend", [&b"BLENDER17-01v0503"[..], &new(b"REND", &[0; 72]), &new(b"TEST", &body)].concat())] {
             let p = place(n);
-            std::fs::write(&p, f).unwrap();
-            let (w, h, b) = blend(&p).unwrap();
-            assert_eq!((w, h, &b[..4], &b[8..12]), (2, 2, &[0u8, 0, 255, 255][..], &[255u8, 0, 0, 255][..]));
+            // そのままのものと、2つに区切って圧縮したもの
+            let z = |b: &[u8]| ruzstd::encoding::compress_to_vec(b, ruzstd::encoding::CompressionLevel::Fastest);
+            for f in [f.clone(), [z(&f[..100]), z(&f[100..])].concat()] {
+                std::fs::write(&p, f).unwrap();
+                let (w, h, b) = blend(&p).unwrap();
+                assert_eq!((w, h, &b[..4], &b[8..12]), (2, 2, &[0u8, 0, 255, 255][..], &[255u8, 0, 0, 255][..]));
+            }
             let _ = std::fs::remove_file(p);
         }
         let p = place("broken.blend");

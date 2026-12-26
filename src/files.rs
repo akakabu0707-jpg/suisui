@@ -1,5 +1,5 @@
 //! フォルダーの読み込み、検索、並べ替え、プレビュー。すべて画面とは別のスレッドで動く。
-//! ここにはファイルを書き換える・動かす・消す処理は1つもない（それは ops.rs だけ）。
+//! ここにはファイルを書き換える・動かす・消す処理は1つもない（それは ops.rs と、新しく作るだけの pack.rs）。
 use crate::sys;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,8 @@ pub struct Entry {
     pub cloud: bool,
     pub size: u64,
     pub time: Option<SystemTime>,
+    /// 連番の画像をまとめたもの
+    pub seq: Option<Arc<crate::seq::Seq>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,6 +49,8 @@ pub enum Msg {
     Listed { gen: u64, dir: PathBuf, result: Result<Vec<Entry>, String>, took: Duration },
     Found { gen: u64, items: Vec<Entry>, done: bool, full: bool },
     Preview { gen: u64, what: Preview },
+    /// 分かったフォルダーの大きさ
+    Weight { gen: u64, sizes: Vec<(PathBuf, u64)>, done: bool },
     Drives(Vec<sys::Drive>),
     /// 見ているフォルダーに、増えたり減ったりしたものがある
     Changed(PathBuf),
@@ -154,6 +158,7 @@ fn entry(e: &std::fs::DirEntry) -> Entry {
         cloud: f.cloud,
         size: if dir { 0 } else { meta.as_ref().map_or(0, |m| m.len()) },
         time: meta.and_then(|m| m.modified().ok()),
+        seq: None,
         path,
     }
 }
@@ -286,25 +291,14 @@ fn look(e: &Entry) -> Preview {
     if e.cloud {
         return Preview::None("中身はクラウドにあります。開くとダウンロードされます");
     }
-    if matches!(ext(&e.name).as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp") {
+    if matches!(ext(&e.name).as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tga" | "tif" | "tiff" | "exr" | "hdr") {
         return picture(&e.path).unwrap_or(Preview::None("この画像は表示できませんでした"));
     }
     text(&e.path)
 }
 
 fn picture(p: &Path) -> Option<Preview> {
-    use image::ImageDecoder;
-    let mut r = image::ImageReader::open(p).ok()?.with_guessed_format().ok()?;
-    let mut l = image::Limits::default();
-    l.max_image_width = Some(20000);
-    l.max_image_height = Some(20000);
-    r.limits(l);
-    let mut d = r.into_decoder().ok()?;
-    let turn = d.orientation().ok();
-    let mut img = image::DynamicImage::from_decoder(d).ok()?;
-    if let Some(t) = turn {
-        img.apply_orientation(t);
-    }
+    let mut img = crate::seq::open(p)?;
     let full = [img.width(), img.height()];
     if full[0].max(full[1]) > 1800 {
         img = img.thumbnail(1800, 1800);

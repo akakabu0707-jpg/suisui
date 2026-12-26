@@ -7,6 +7,10 @@ pub struct Conf {
     pub grid: HashMap<PathBuf, bool>,
     /// 左に留めたフォルダー
     pub pins: Vec<PathBuf>,
+    /// 連番を1枚ずつ見せるフォルダー
+    pub flat: Vec<PathBuf>,
+    /// 連番を再生する速さ
+    pub fps: f32,
     pub tile: f32,
     pub dark: Option<bool>,
     /// 左と上を透かす
@@ -50,11 +54,13 @@ impl Conf {
         Conf::read(&file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default())
     }
     fn read(s: &str) -> Conf {
-        let mut c = Conf { grid: HashMap::new(), pins: vec![], tile: 148.0, dark: None, glass: true };
+        let mut c = Conf { grid: HashMap::new(), pins: vec![], flat: vec![], fps: 24.0, tile: 148.0, dark: None, glass: true };
         for l in s.lines() {
             match l.split_once('=') {
                 Some(("grid", p)) => drop(c.grid.insert(p.into(), true)),
                 Some(("list", p)) => drop(c.grid.insert(p.into(), false)),
+                Some(("flat", p)) => c.flat.push(p.into()),
+                Some(("fps", v)) => c.fps = v.parse().ok().filter(|v: &f32| v.is_finite()).unwrap_or(24.0).clamp(1.0, 120.0),
                 Some(("pin", p)) => c.pins.push(p.into()),
                 Some(("tile", v)) => c.tile = v.parse().ok().filter(|v: &f32| v.is_finite()).unwrap_or(148.0).clamp(88.0, 288.0),
                 Some(("glass", v)) => c.glass = v == "1",
@@ -72,6 +78,8 @@ impl Conf {
         if !self.glass {
             s += "glass=0\n";
         }
+        s += &format!("fps={}\n", self.fps);
+        self.flat.iter().for_each(|p| s += &format!("flat={}\n", p.display()));
         self.pins.iter().for_each(|p| s += &format!("pin={}\n", p.display()));
         let mut v: Vec<_> = self.grid.iter().collect();
         v.sort();

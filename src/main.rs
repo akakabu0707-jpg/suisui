@@ -5,13 +5,16 @@ mod conf;
 mod files;
 mod look;
 mod many;
+mod media;
 mod menu;
 mod ops;
 mod pack;
 mod select;
+mod seq;
 mod shell;
 mod sys;
 mod thumbs;
+mod weigh;
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use files::{Entry, Gen, Msg, Preview, Sort, Wake};
@@ -89,6 +92,7 @@ halves! {
     enter: f32, way: f32, back: Vec<Spot>, ahead: Vec<Spot>, restore: Option<Spot>, by: Sort, down: bool,
     list_gen: Gen, asked: Option<(u64, Instant)>, took: Duration, error: Option<String>,
     query: String, focus_query: bool, deep: bool, deep_gen: Gen, deep_now: Option<(u64, bool, bool)>, kept: Vec<Entry>, rows: Rect,
+    weigh: Option<bool>, weigh_gen: Gen,
 }
 
 struct App {
@@ -181,12 +185,21 @@ struct App {
     /// 下の階層まで探している間の結果。(番号, 終わったか, 上限に届いたか)
     deep_now: Option<(u64, bool, bool)>,
     kept: Vec<Entry>,
+    /// 容量の大きい順に見ているか。調べ終わったら true
+    weigh: Option<bool>,
+    weigh_gen: Gen,
+    known: weigh::Known,
     peek: bool,
     peek_t: Spring,
     peek_from: Rect,
     peek_gen: Gen,
     peek_now: u64,
     shown: Shown,
+    /// 連番の再生
+    /// PDFを、ホイールでどこまでめくりかけたか
+    leaf: f32,
+    media: Option<(media::Media, Option<egui::TextureHandle>, u64)>,
+    play: Option<(seq::Play, Option<egui::TextureHandle>, [u32; 2])>,
     peek_scroll: Spring,
     places: Vec<(&'static str, PathBuf)>,
     drives: Vec<sys::Drive>,
@@ -372,6 +385,12 @@ impl App {
             peek_now: 0,
             shown: Shown::Wait,
             peek_scroll: Spring::default(),
+            play: None,
+            media: None,
+            leaf: 0.0,
+            weigh: None,
+            weigh_gen: Gen::default(),
+            known: Default::default(),
             places,
             drives: vec![],
             lively: sys::lively(),
@@ -450,7 +469,11 @@ impl App {
         if self.marks.is_empty() {
             return vec![];
         }
-        self.view.iter().map(|i| &self.items[*i as usize].path).filter(|p| self.marks.contains(*p)).cloned().collect()
+        // 連番をまとめたものは、中の1枚ずつに直す
+        self.view.iter().map(|i| &self.items[*i as usize]).filter(|e| self.marks.contains(&e.path)).flat_map(|e| match &e.seq {
+            Some(s) => s.files.iter().map(|f| f.1.clone()).collect(),
+            None => vec![e.path.clone()],
+        }).collect()
     }
     fn say(&mut self, text: impl Into<String>, bad: bool) {
         self.toast = Some(Toast { text: text.into(), bad, undo: false, at: Instant::now() });
@@ -546,8 +569,9 @@ impl App {
         }
     }
     fn rename(&mut self) {
-        if self.marks.len() > 1 {
-            let items = self.view.iter().map(|i| &self.items[*i as usize]).filter(|e| self.marks.contains(&e.path)).map(|e| (e.path.clone(), e.dir)).collect();
+        if self.marks.len() > 1 || self.picked().is_some_and(|e| e.seq.is_some()) {
+            let dirs: HashSet<&PathBuf> = self.items.iter().filter(|e| e.dir).map(|e| &e.path).collect();
+            let items = self.targets().into_iter().map(|p| { let d = dirs.contains(&p); (p, d) }).collect();
             self.many = Some(many::Many::new(items));
             return;
         }
@@ -728,6 +752,9 @@ impl App {
         self.cell = cell;
     }
     fn set_grid(&mut self, on: bool) {
+        if on && self.weigh.is_some() {
+            self.weigh();
+        }
         self.grid = on;
         self.conf.grid.insert(self.dir.clone(), on);
         self.conf.save();
@@ -770,6 +797,7 @@ impl App {
             enter: 0.0, way: 0.0, back: vec![], ahead: vec![], restore: None, by: self.by, down: self.down,
             list_gen: Gen::default(), asked: None, took: Duration::ZERO, error: None,
             query: String::new(), focus_query: false, deep: false, deep_gen: Gen::default(), deep_now: None, kept: vec![], rows: Rect::ZERO,
+            weigh: None, weigh_gen: Gen::default(),
         }));
         (self.side, self.active) = (0, 0);
         self.flip();
@@ -839,8 +867,39 @@ impl App {
             self.tab -= 1;
         }
     }
+    /// 今のフォルダーの中の、フォルダーの大きさを調べ始める
+    fn weigh_now(&mut self) {
+        self.weigh = Some(false);
+        {
+            // もう分かっているものは、すぐ出す
+            let known = self.known.lock().unwrap();
+            self.items.iter_mut().filter(|e| e.dir).for_each(|e| e.size = known.get(&e.path).copied().unwrap_or(0));
+        }
+        self.items.sort_by(|a, b| b.size.cmp(&a.size));
+        let dirs = self.items.iter().filter(|e| e.dir).map(|e| e.path.clone()).collect();
+        weigh::start(dirs, self.known.clone(), self.weigh_gen.clone(), self.tx.clone(), self.wake.clone());
+    }
+    fn weigh(&mut self) {
+        if self.weigh.take().is_some() {
+            self.weigh_gen.next();
+            self.items.iter_mut().filter(|e| e.dir).for_each(|e| e.size = 0);
+        } else {
+            self.query.clear();
+            self.query_changed();
+            self.grid = false;
+            self.fit(self.rows);
+            self.known.lock().unwrap().clear();
+            self.weigh_now();
+            self.scroll.to = 0.0;
+        }
+        self.resort();
+    }
     fn resort(&mut self) {
         let keep = self.picked().map(|e| e.path.clone());
+        if self.weigh.is_some() {
+            self.items.sort_by(|a, b| b.size.cmp(&a.size));
+            return self.filter(keep);
+        }
         files::sort(&mut self.items, self.by, self.down);
         files::sort(&mut self.kept, self.by, self.down);
         self.filter(keep);
@@ -885,6 +944,11 @@ impl App {
             self.peek_now = self.peek_gen.next();
             self.shown = Shown::Wait;
             self.peek_scroll.jump(0.0);
+            self.play = e.seq.clone().filter(|_| !e.cloud).map(|s| (seq::Play::new(s, self.wake.clone()), None, [0; 2]));
+            self.media = media::kind(&files::ext(&e.name)).filter(|_| !e.dir && !e.cloud).map(|k| (media::Media::new(e.path.clone(), k, self.wake.clone()), None, 0));
+            if self.play.is_some() || self.media.is_some() {
+                return;
+            }
             files::preview(e, self.peek_gen.clone(), self.peek_now, self.tx.clone(), self.wake.clone());
         }
     }
@@ -901,6 +965,10 @@ impl App {
         }
     }
     fn open(&mut self) {
+        // 連番は、開くかわりに再生する
+        if self.marks.len() == 1 && self.picked().is_some_and(|e| e.seq.is_some()) {
+            return self.toggle_peek();
+        }
         let all = self.targets();
         if all.len() > 1 {
             // まとめて開くのは、うっかりしやすいので控えめに
@@ -926,6 +994,7 @@ impl App {
             let away = self.other.as_ref().is_some_and(|o| match &m {
                 Msg::Listed { gen, .. } => o.list_gen.is(*gen),
                 Msg::Found { gen, .. } => o.deep_gen.is(*gen),
+                Msg::Weight { gen, .. } => o.weigh_gen.is(*gen),
                 _ => false,
             });
             if away {
@@ -981,7 +1050,7 @@ impl App {
                     if moved {
                         self.edit = None;
                         self.marks.clear();
-                        self.grid = self.conf.grid(&dir);
+                        self.grid = self.conf.grid(&dir) && self.weigh.is_none();
                         self.fit(self.rows);
                         if let Ok(mut w) = self.watched.lock() {
                             *w = dir.clone();
@@ -997,7 +1066,7 @@ impl App {
                     }
                     match result {
                         Ok(v) => {
-                            self.items = v;
+                            self.items = if self.conf.flat.contains(&self.dir) { v } else { seq::group(v) };
                             self.error = None;
                         }
                         Err(e) => {
@@ -1007,6 +1076,9 @@ impl App {
                     }
                     // 読み込んでいる間に並べ方が変わっていても合うように
                     files::sort(&mut self.items, self.by, self.down);
+                    if self.weigh.is_some() {
+                        self.weigh_now();
+                    }
                     let spot = self.restore.take();
                     self.pick = None;
                     let (at, v) = (self.scroll.x, self.scroll.v);
@@ -1044,6 +1116,14 @@ impl App {
                     self.filter(keep);
                     if (first || self.pick.is_none()) && !self.view.is_empty() {
                         self.choose(0, false);
+                    }
+                }
+                Msg::Weight { gen, sizes, done } if self.weigh_gen.is(gen) && self.weigh.is_some() => {
+                    self.weigh = Some(done);
+                    if !sizes.is_empty() {
+                        let m: std::collections::HashMap<_, _> = sizes.into_iter().collect();
+                        self.items.iter_mut().filter(|e| e.dir).for_each(|e| if let Some(n) = m.get(&e.path) { e.size = *n });
+                        self.resort();
                     }
                 }
                 Msg::Preview { gen, what } if gen == self.peek_now => {
@@ -1112,6 +1192,20 @@ impl App {
                     };
                     if m.shift && free { self.extend(to, true) } else { self.choose(to, true) }
                 }
+                Key::ArrowLeft | Key::ArrowRight if self.peek && self.play.is_some() => {
+                    if let Some((p, ..)) = &mut self.play {
+                        p.on = false;
+                        let n = p.seq.files.len();
+                        p.seek((p.at as usize + if k == Key::ArrowRight { 1 } else { n - 1 }) % n);
+                    }
+                }
+                Key::ArrowLeft | Key::ArrowRight if self.peek && self.media.is_some() => {
+                    if let Some((m, ..)) = &self.media {
+                        // 5秒ずつ。PDFは1ページずつ
+                        let d = if m.kind == media::Kind::Pdf { 1.0 } else { 5.0 };
+                        m.go(media::Do::Seek((m.now().at + if k == Key::ArrowRight { d } else { -d }).max(0.0)));
+                    }
+                }
                 Key::ArrowLeft | Key::ArrowRight if self.grid && !typing && !m.command => {
                     let to = at.map_or(0, |i| if k == Key::ArrowRight { i + 1 } else { i.saturating_sub(1) });
                     if m.shift && free { self.extend(to, true) } else { self.choose(to, true) }
@@ -1140,6 +1234,7 @@ impl App {
                 Key::Backspace if !typing => self.step(false),
                 Key::Space if !typing => self.toggle_peek(),
                 Key::F5 => {
+                    self.known.lock().unwrap().clear();
                     self.thumbs.clear();
                     self.refresh();
                 }
@@ -1533,6 +1628,9 @@ impl App {
             }
             if resp.clicked() {
                 // 日付と大きさは、新しい・大きい順のほうがよく使う
+                if self.weigh.is_some() {
+                    self.weigh();
+                }
                 self.down = if on { !self.down } else { s != Sort::Name };
                 self.by = s;
                 self.resort();
@@ -1648,6 +1746,7 @@ impl App {
                 p.rect_filled(line(from).union(line(i - 1)), 9.0, chosen.gamma_multiply(0.72));
             }
         }
+        let heavy = self.items.iter().map(|e| e.size).max().unwrap_or(1).max(1);
         let mut done = None;
         for (n, i) in (first..self.view.len().min(first + count)).enumerate() {
             let e = &self.items[self.view[i] as usize];
@@ -1667,6 +1766,13 @@ impl App {
                 let c = c.translate(vec2(dx, 0.0));
                 let pic = Rect::from_min_size(c.min + vec2(8.0, 8.0), vec2(c.width() - 16.0, c.height() - 56.0));
                 Self::tile(&q, e, pic, tex, k);
+                if let Some(s) = &e.seq {
+                    // 枚数の札。抜けがあれば色を変える
+                    let g = q.layout_no_wrap(format!("{}枚", files::commas(s.files.len())), bold(12.0), Color32::WHITE);
+                    let b = Rect::from_min_size(pos2(pic.right() - g.size().x - 20.0, pic.top() + 6.0), g.size() + vec2(14.0, 6.0));
+                    q.rect_filled(b, 8.0, if s.gaps.is_empty() { Color32::from_black_alpha(170) } else { Color32::from_rgb(0xb0, 0x6a, 0x10) });
+                    q.galley(b.min + vec2(7.0, 3.0), g, Color32::WHITE);
+                }
                 let name = Rect::from_min_max(pos2(c.left() + 6.0, pic.bottom() + 6.0), pos2(c.right() - 6.0, c.bottom() - 2.0));
                 if let Some(ed) = self.edit.as_mut().filter(|x| x.path == e.path) {
                     done = Self::name_field(ui, ed, Rect::from_min_size(name.min, vec2(name.width(), 28.0)), k);
@@ -1681,6 +1787,11 @@ impl App {
                 continue;
             }
             let y = top + i as f32 * ROW + ROW / 2.0;
+            if self.weigh.is_some() && e.size > 0 {
+                // いちばん大きいものを端までとした、割合の帯
+                let l = line(i);
+                q.rect_filled(Rect::from_min_size(l.min, vec2((l.width() * (e.size as f64 / heavy as f64) as f32).max(3.0), l.height())), 9.0, k.main.gamma_multiply(0.13));
+            }
             let ic = pos2(r.left() + 34.0 + dx, y);
             if e.dir {
                 look::folder(&q, ic, 20.0, k);
@@ -1697,13 +1808,20 @@ impl App {
             if let Some(pl) = e.place.as_ref().filter(|p| !p.is_empty()) {
                 job.append(pl, 12.0, egui::TextFormat { font_id: plain(12.5), color: k.soft, valign: egui::Align::Center, ..Default::default() });
             }
+            if let Some(s) = &e.seq {
+                let f = |c| egui::TextFormat { font_id: plain(12.5), color: c, valign: egui::Align::Center, ..Default::default() };
+                job.append(&format!("{}枚", files::commas(s.files.len())), 12.0, f(k.soft));
+                if !s.gaps.is_empty() {
+                    job.append(&format!("{}枚抜け", files::commas(s.lost() as usize)), 10.0, f(k.folder));
+                }
+            }
             job.wrap = egui::text::TextWrapping::truncate_at_width((date - 14.0 - r.left() - 52.0).max(20.0));
             let g = q.layout_job(job);
             q.with_clip_rect(name.intersect(r)).galley(pos2(r.left() + 52.0 + dx, y - g.size().y / 2.0), g, k.text);
             if let Some(t) = e.time.filter(|_| !Self::slim(r)) {
                 q.text(pos2(date + dx, y), Align2::LEFT_CENTER, sys::when(t, now), plain(13.0), k.soft);
             }
-            if !e.dir {
+            if !e.dir || self.weigh.is_some() {
                 q.text(pos2(size + dx, y), Align2::RIGHT_CENTER, files::size(e.size), plain(13.0), k.soft);
             }
         }
@@ -1783,7 +1901,10 @@ impl App {
         let many = self.marks.len();
         let can = self.error.is_none();
         let folder = many == 1 && self.picked().is_some_and(|e| e.dir);
+        let seq = many == 1 && self.picked().is_some_and(|e| e.seq.is_some());
         let packed = self.targets().iter().take(200).any(|p| pack::can_open(&files::ext(&many::name_of(p))));
+        let flat = self.conf.flat.contains(&self.dir);
+        let group = self.items.iter().any(|e| e.seq.is_some());
         let two = self.other.is_some();
         let pinned = self.targets().first().is_some_and(|p| self.conf.pins.contains(p));
         // Shiftを押しながらの右クリックは、ほかのアプリの項目をすぐ出す
@@ -1801,9 +1922,11 @@ impl App {
                 }
             };
             if many > 0 {
-                row(ui, 1, "開く", "Enter", true);
-                row(ui, 2, "中をのぞく", "スペース", many == 1);
-                if many == 1 && !folder {
+                row(ui, 1, if seq { "再生する" } else { "開く" }, "Enter", true);
+                if !seq {
+                    row(ui, 2, "中をのぞく", "スペース", many == 1);
+                }
+                if many == 1 && !folder && !seq {
                     row(ui, 19, "プログラムから開く", "", true);
                 }
                 if folder {
@@ -1817,12 +1940,12 @@ impl App {
             row(ui, 7, "貼り付け", "Ctrl+V", can);
             ui.separator();
             if many > 0 {
-                row(ui, 8, if many > 1 { "まとめて名前を変える" } else { "名前を変える" }, "F2", true);
+                row(ui, 8, if many > 1 || seq { "まとめて名前を変える" } else { "名前を変える" }, "F2", true);
                 row(ui, 20, "zipにまとめる", "", can);
                 if packed {
                     row(ui, 21, "ここに展開", "", can);
                 }
-                row(ui, 9, if many > 1 { "まとめてごみ箱へ" } else { "ごみ箱へ" }, "Delete", true);
+                row(ui, 9, if many > 1 || seq { "まとめてごみ箱へ" } else { "ごみ箱へ" }, "Delete", true);
                 ui.separator();
             }
             row(ui, 10, "新しいフォルダー", "Ctrl+Shift+N", can);
@@ -1843,6 +1966,12 @@ impl App {
             } else {
                 row(ui, 13, "読み直す", "F5", true);
             }
+            if flat {
+                row(ui, 23, "連番をまとめて表示", "", true);
+            } else if group {
+                row(ui, 23, "連番を1枚ずつ表示", "", true);
+            }
+            row(ui, 24, if self.weigh.is_some() { "いつもの並びに戻す" } else { "容量の大きい順に見る" }, "", can);
             ui.separator();
             row(ui, 22, if many > 0 { "ほかのアプリの項目…" } else { "新規作成など、Windowsの項目…" }, "Shift+右クリック", can);
         });
@@ -1866,6 +1995,16 @@ impl App {
             (20, _) => self.zip(),
             (21, _) => self.unzip(),
             (22, _) => self.more(),
+            (24, _) => self.weigh(),
+            (23, _) => {
+                if flat {
+                    self.conf.flat.retain(|d| *d != self.dir);
+                } else {
+                    self.conf.flat.push(self.dir.clone());
+                }
+                self.conf.save();
+                self.refresh();
+            }
             (18, Some(p)) => {
                 self.beside = Some(p);
                 ui.ctx().request_repaint();
@@ -2376,6 +2515,7 @@ impl App {
             Some((_, _, true)) => format!("{n} 件（多すぎるので、ここまでにしました）"),
             Some(_) => format!("{n} 件見つかりました"),
             None if !self.query.trim().is_empty() => format!("{n} 件"),
+            None if self.weigh.is_some() => format!("{}合計 {}　右クリックで、いつもの並びに戻せます", if self.weigh == Some(false) { "容量を調べています…　" } else { "" }, files::size(self.items.iter().map(|e| e.size).sum())),
             None => format!("{n} 項目を{}で表示", if self.took.as_millis() < 1 { "1ミリ秒未満".into() } else { format!("{}ミリ秒", self.took.as_millis()) }),
         };
         let left = if self.marks.len() > 1 {
@@ -2402,6 +2542,196 @@ impl App {
         }
     }
 
+    /// 動画、音声、PDF。戻り値は右上に出す説明
+    fn watching(&mut self, ui: &mut egui::Ui, p: &egui::Painter, r: Rect, k: &Colors, e: &Entry) -> String {
+        use media::{Do, Kind};
+        let Some((m, tex, turn)) = &mut self.media else { return String::new() };
+        let n = m.now();
+        let size = files::size(e.size);
+        if let Some(s) = n.error {
+            let c = r.center() - vec2(0.0, 22.0);
+            look::sheet(p, c, 72.0, &files::ext(&e.name), k);
+            p.text(c + vec2(0.0, 64.0), Align2::CENTER_CENTER, s, plain(13.5), k.soft);
+            return size;
+        }
+        if let (Some(f), true) = (&n.frame, *turn != n.turn) {
+            let img = egui::ColorImage::from_rgba_unmultiplied(f.size, &f.rgba);
+            match tex {
+                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                None => *tex = Some(ui.ctx().load_texture("media", img, egui::TextureOptions::LINEAR)),
+            }
+            *turn = n.turn;
+        }
+        let pdf = m.kind == Kind::Pdf;
+        let pic = r.with_max_y(r.bottom() - 58.0);
+        let hit = ui.interact(pic, ui.scope_id().with("media"), Sense::click());
+        match (&tex, m.kind) {
+            (Some(t), _) => {
+                let s = t.resolution_vec2();
+                let z = (pic.width() / s.x).min(pic.height() / s.y).min(1.0);
+                p.image(t.id(), Rect::from_center_size(pic.center(), s * z), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+            }
+            (None, Kind::Sound) => {
+                look::sheet(p, pic.center(), 72.0, &files::ext(&e.name), k);
+            }
+            _ => {
+                p.text(pic.center(), Align2::CENTER_CENTER, "開いています…", plain(13.5), k.soft);
+            }
+        }
+        let y = r.bottom() - 29.0;
+        let button = |ui: &mut egui::Ui, x: f32, id: &str| {
+            let b = Rect::from_center_size(pos2(x, y), vec2(36.0, 36.0));
+            let h = ui.interact(b, ui.scope_id().with(id), Sense::click());
+            p.circle_filled(b.center(), 17.0, if h.hovered() { k.pick } else { k.hover });
+            h
+        };
+        if pdf {
+            let mut go = 0.0;
+            for (x, id, d) in [(r.center().x - 82.0, "前", -1.0f32), (r.center().x + 82.0, "次", 1.0)] {
+                if button(ui, x, id).clicked() {
+                    go = d as f64;
+                }
+                look::stroke(p, pos2(x, y), &[(-2.0 * d, -5.0), (3.0 * d, 0.0), (-2.0 * d, 5.0)], 1.0, k.text);
+            }
+            p.text(pos2(r.center().x, y), Align2::CENTER_CENTER, format!("{} / {}", n.at as u32 + 1, n.all as u32), plain(13.5), k.text);
+            // ホイールでもめくれる
+            let w = ui.input(|i| i.events.iter().map(|e| match e {
+                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => delta.y / 60.0,
+                egui::Event::MouseWheel { delta, .. } => delta.y,
+                _ => 0.0,
+            }).sum::<f32>());
+            self.leaf += w;
+            if self.leaf.abs() >= 1.0 {
+                go = -self.leaf.signum() as f64;
+                self.leaf = 0.0;
+            }
+            if go != 0.0 {
+                m.go(Do::Seek((n.at + go).clamp(0.0, (n.all - 1.0).max(0.0))));
+            }
+            return size;
+        }
+        let bh = button(ui, r.left() + 34.0, "play b");
+        let c = bh.rect.center();
+        if n.on {
+            for x in [-3.5, 3.5] {
+                p.rect_filled(Rect::from_center_size(c + vec2(x, 0.0), vec2(3.6, 12.0)), 1.0, k.text);
+            }
+        } else {
+            p.add(egui::Shape::convex_polygon(vec![c + vec2(-4.0, -7.0), c + vec2(8.0, 0.0), c + vec2(-4.0, 7.0)], k.text, Stroke::NONE));
+        }
+        if bh.clicked() || hit.clicked() {
+            m.go(Do::Play(!n.on));
+        }
+        let clock = |s: f64| if s >= 3600.0 { format!("{}:{:02}:{:02}", s as u64 / 3600, s as u64 / 60 % 60, s as u64 % 60) } else { format!("{}:{:02}", s as u64 / 60, s as u64 % 60) };
+        let g = p.layout_no_wrap(format!("{} / {}", clock(n.at), clock(n.all)), plain(12.5), k.soft);
+        let x = r.right() - 20.0 - g.size().x;
+        p.galley(pos2(x, y - g.size().y / 2.0), g, k.soft);
+        let bar = Rect::from_min_max(pos2(r.left() + 66.0, y - 12.0), pos2(x - 18.0, y + 12.0));
+        let line = Rect::from_center_size(bar.center(), vec2(bar.width(), 5.0));
+        let bar = ui.interact(bar, ui.scope_id().with("media bar"), Sense::click_and_drag());
+        let mut part = if n.all > 0.0 { (n.at / n.all) as f32 } else { 0.0 }.clamp(0.0, 1.0);
+        if let (true, Some(q)) = (bar.is_pointer_button_down_on(), bar.interact_pointer_pos()) {
+            part = ((q.x - line.left()) / line.width()).clamp(0.0, 1.0);
+            // 動かしている間は、動いたときだけ頼む
+            if ui.input(|i| i.pointer.any_pressed() || i.pointer.delta().x != 0.0) {
+                m.go(Do::Seek(part as f64 * n.all));
+            }
+        }
+        p.rect_filled(line, 2.5, k.line);
+        let now = line.left() + line.width() * part;
+        p.rect_filled(line.with_max_x(now), 2.5, k.main);
+        p.circle_filled(pos2(now, y), if bar.hovered() || bar.dragged() { 7.5 } else { 6.0 }, k.text);
+        match &n.frame {
+            Some(f) => format!("{} × {}　{size}", f.full[0], f.full[1]),
+            None => size,
+        }
+    }
+    /// 連番の再生。戻り値は右上に出す説明
+    fn playing(&mut self, ui: &mut egui::Ui, p: &egui::Painter, r: Rect, k: &Colors, dt: f32, busy: &mut bool) -> String {
+        let fps = self.conf.fps;
+        let mut set = None;
+        let Some((play, tex, full)) = &mut self.play else { return String::new() };
+        let (i, frame, ready) = play.step(dt, fps);
+        if let (Some(f), true) = (&frame, play.shown != Some(i)) {
+            let img = egui::ColorImage::from_rgba_unmultiplied(f.size, &f.rgba);
+            match tex {
+                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                None => *tex = Some(ui.ctx().load_texture("play", img, egui::TextureOptions::LINEAR)),
+            }
+            *full = f.full;
+            play.shown = Some(i);
+        }
+        *busy |= play.on || !ready;
+        let seq = play.seq.clone();
+        let n = seq.files.len();
+        let pic = r.with_max_y(r.bottom() - 58.0);
+        let hit = ui.interact(pic, ui.scope_id().with("play"), Sense::click());
+        if hit.clicked() {
+            play.on = !play.on;
+        }
+        if let Some(t) = tex.as_ref().filter(|_| !(ready && frame.is_none())) {
+            let s = t.resolution_vec2();
+            let z = (pic.width() / s.x).min(pic.height() / s.y).min(1.0);
+            p.image(t.id(), Rect::from_center_size(pic.center(), s * z), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        } else if ready {
+            p.text(pic.center(), Align2::CENTER_CENTER, "このコマは表示できませんでした", plain(13.5), k.soft);
+        }
+        // 下の操作
+        let y = r.bottom() - 29.0;
+        let b = Rect::from_center_size(pos2(r.left() + 34.0, y), vec2(36.0, 36.0));
+        let bh = ui.interact(b, ui.scope_id().with("play b"), Sense::click());
+        p.circle_filled(b.center(), 17.0, if bh.hovered() { k.pick } else { k.hover });
+        if play.on {
+            for x in [-3.5, 3.5] {
+                p.rect_filled(Rect::from_center_size(b.center() + vec2(x, 0.0), vec2(3.6, 12.0)), 1.0, k.text);
+            }
+        } else {
+            p.add(egui::Shape::convex_polygon(vec![b.center() + vec2(-4.0, -7.0), b.center() + vec2(8.0, 0.0), b.center() + vec2(-4.0, 7.0)], k.text, Stroke::NONE));
+        }
+        if bh.clicked() {
+            play.on = !play.on;
+        }
+        let mut x = r.right() - 16.0;
+        for f in [60.0, 30.0, 24.0, 12.0] {
+            let z = Rect::from_min_size(pos2(x - 34.0, y - 14.0), vec2(32.0, 28.0));
+            let h = ui.interact(z, ui.scope_id().with(("fps", f as i32)), Sense::click()).on_hover_text(format!("1秒に{f}コマ"));
+            p.rect_filled(z, 7.0, if fps == f { k.pick } else if h.hovered() { k.hover } else { Color32::TRANSPARENT });
+            p.text(z.center(), Align2::CENTER_CENTER, format!("{f}"), plain(12.5), if fps == f { k.text } else { k.soft });
+            if h.clicked() {
+                set = Some(f);
+            }
+            x -= 36.0;
+        }
+        let bar = Rect::from_min_max(pos2(r.left() + 66.0, y - 12.0), pos2(x - 14.0, y + 12.0));
+        let line = Rect::from_center_size(bar.center(), vec2(bar.width(), 5.0));
+        let bar = ui.interact(bar, ui.scope_id().with("play bar"), Sense::click_and_drag());
+        if let (true, Some(m)) = (bar.is_pointer_button_down_on(), bar.interact_pointer_pos()) {
+            play.on = false;
+            play.seek((((m.x - line.left()) / line.width()).clamp(0.0, 1.0) * (n - 1) as f32).round() as usize);
+        }
+        p.rect_filled(line, 2.5, k.line);
+        let (first, last) = (seq.files[0].0, seq.files[n - 1].0.max(seq.files[0].0 + 1));
+        let place = |v: u64| line.left() + line.width() * (v - first) as f32 / (last - first) as f32;
+        let now = place(seq.files[i].0);
+        p.rect_filled(line.with_max_x(now), 2.5, k.main);
+        // 抜けているところに印
+        for g in seq.gaps.iter().take(300) {
+            p.rect_filled(Rect::from_min_max(pos2(place(g.0) - 1.5, line.top() - 4.0), pos2(place(g.1) + 1.5, line.bottom() + 4.0)), 1.5, k.folder);
+        }
+        p.circle_filled(pos2(now, y), if bar.hovered() || bar.dragged() { 7.5 } else { 6.0 }, k.text);
+        let slow = play.on && play.real > 0.5 && play.real < fps * 0.85;
+        let mut s = format!("{} / {n}枚　{} × {}", i + 1, full[0], full[1]);
+        if slow {
+            s = format!("読み込みが追いつかず、約{:.0}コマ/秒　{s}", play.real);
+        } else if !seq.gaps.is_empty() {
+            s = format!("抜け：{}　{s}", seq.lost_text());
+        }
+        if let Some(f) = set {
+            self.conf.fps = f;
+            self.conf.save();
+        }
+        s
+    }
     fn peek(&mut self, ui: &mut egui::Ui, full: Rect, k: &Colors, dt: f32) -> bool {
         let mut busy = false;
         if self.lively {
@@ -2415,6 +2745,8 @@ impl App {
         if t < 0.004 && !self.peek {
             // 見ていない画像をメモリに残さない
             self.shown = Shown::Wait;
+            self.play = None;
+            self.media = None;
             return busy;
         }
         let Some(e) = self.picked().cloned() else { return busy };
@@ -2423,6 +2755,21 @@ impl App {
         ui.painter().rect_filled(full, 0.0, Color32::from_black_alpha((t * 130.0) as u8));
         let most = full.size() * vec2(0.8, 0.86) - vec2(0.0, 52.0);
         let want = match &self.shown {
+            _ if self.media.is_some() => {
+                let (m, t, _) = self.media.as_ref().unwrap();
+                match m.kind {
+                    media::Kind::Sound => vec2(520.0, 200.0),
+                    _ if m.now().error.is_some() => vec2(520.0, 240.0),
+                    k => {
+                        let s = t.as_ref().map_or(if k == media::Kind::Pdf { vec2(1060.0, 1500.0) } else { vec2(960.0, 540.0) }, |t| t.resolution_vec2());
+                        (s * (most.x / s.x).min((most.y - 58.0) / s.y).min(1.0)).max(vec2(480.0, 120.0)) + vec2(0.0, 58.0)
+                    }
+                }
+            }
+            _ if self.play.is_some() => {
+                let s = self.play.as_ref().and_then(|p| p.1.as_ref()).map_or(vec2(960.0, 540.0), |t| t.resolution_vec2());
+                (s * (most.x / s.x).min((most.y - 58.0) / s.y).min(1.0)).max(vec2(560.0, 120.0)) + vec2(0.0, 58.0)
+            }
             Shown::Image(_, s, _) => (*s * (most.x / s.x).min(most.y / s.y).min(1.0)).max(vec2(320.0, 120.0)),
             Shown::Text(..) => vec2(most.x.min(820.0), most.y),
             _ => vec2(420.0, 220.0),
@@ -2441,6 +2788,8 @@ impl App {
         let ext = files::ext(&e.name);
         let mut info = if e.dir { "フォルダー".to_string() } else { format!("{}　{}", look::kind(&ext).1, files::size(e.size)) };
         match &mut self.shown {
+            _ if self.play.is_some() => info = self.playing(ui, &p, inside, k, dt, &mut busy),
+            _ if self.media.is_some() => info = self.watching(ui, &p, inside, k, &e),
             Shown::Image(tex, s, px) => {
                 info = format!("{} × {}　{}", px[0], px[1], files::size(e.size));
                 let z = (inside.width() / s.x).min(inside.height() / s.y).min(1.0);
@@ -2477,7 +2826,8 @@ impl App {
         let g = p.layout_job(job);
         p.galley(pos2(r.left() + 20.0, r.top() + 26.0 - g.size().y / 2.0), g, k.text);
         p.hline(r.x_range(), r.top() + 52.0, Stroke::new(1.0, k.line));
-        if shade.clicked() && self.peek {
+        let out = self.play.is_none() && self.media.is_none() || shade.interact_pointer_pos().is_some_and(|p| !end.contains(p));
+        if shade.clicked() && out && self.peek {
             self.toggle_peek();
         }
         busy

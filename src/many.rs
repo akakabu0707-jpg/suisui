@@ -37,9 +37,18 @@ impl Many {
     pub fn new(items: Vec<(PathBuf, bool)>) -> Many {
         let base = items.first().map(|(p, d)| {
             let n = name_of(p);
-            split(&n, *d).0.trim_end_matches(|c: char| c.is_ascii_digit() || " _-()".contains(c)).to_string() + "_"
+            // 最後の番号だけを外す。「カット03_0001」なら「カット03_」
+            let s = split(&n, *d).0;
+            s.trim_end_matches(')').trim_end_matches(|c: char| c.is_ascii_digit()).trim_end_matches(|c: char| " _-(".contains(c)).to_string() + "_"
         }).unwrap_or_default();
-        let digits = items.len().to_string().len().max(2);
+        // もとの番号が「0001」のような形なら、けたをそろえる
+        let was = items.first().map_or(0, |(p, d)| {
+            let n = name_of(p);
+            let s = split(&n, *d).0;
+            let k = s.len() - s.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+            if (3..=8).contains(&k) { k } else { 0 }
+        });
+        let digits = items.len().to_string().len().max(2).max(was);
         Many { items, way: Way::Number, base, first: "1".into(), digits, find: String::new(), with: String::new(), head: String::new(), tail: String::new(), fresh: true }
     }
     /// (今の場所, 新しい名前)
@@ -73,6 +82,8 @@ mod tests {
         let mut m = new(&["カット 3.png", "b.tar.gz", ".gitignore", "x"]);
         assert_eq!(m.base, "カット_");
         assert_eq!(names(&m), ["カット_01.png", "カット_02.gz", "カット_03", "カット_04"]);
+        let n = new(&["カット03_0001.png"]);
+        assert_eq!((n.base.as_str(), n.digits), ("カット03_", 4));
         m.first = "98".into();
         m.digits = 3;
         assert_eq!(names(&m)[..2], ["カット_098.png", "カット_099.gz"]);
