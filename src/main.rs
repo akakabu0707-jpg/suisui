@@ -63,7 +63,38 @@ struct Drag {
     items: Vec<PathBuf>,
 }
 
+/// 左右に並べたとき、もう片方を取っておく。片方ずつ App と入れ替えて使う
+macro_rules! halves {
+    ($($f:ident: $t:ty),* $(,)?) => {
+        struct Half { $($f: $t),* }
+        impl App {
+            fn flip(&mut self) {
+                if let Some(o) = &mut self.other {
+                    $(std::mem::swap(&mut self.$f, &mut o.$f);)*
+                    self.side ^= 1;
+                }
+            }
+        }
+    };
+}
+halves! {
+    marks: HashSet<PathBuf>, anchor: usize, edit: Option<Edit>, band: Option<(Pos2, HashSet<PathBuf>)>,
+    next: Vec<PathBuf>, name_next: bool, quiet: bool, stale: bool, watched: Arc<std::sync::Mutex<PathBuf>>,
+    tabs: Vec<Tab>, tab: usize, grid: bool, cols: usize, cell: Vec2, pill_x: Spring,
+    dir: PathBuf, items: Vec<Entry>, view: Vec<u32>, pick: Option<usize>, pill: Spring, glow: Spring, scroll: Spring,
+    enter: f32, way: f32, back: Vec<Spot>, ahead: Vec<Spot>, restore: Option<Spot>, by: Sort, down: bool,
+    list_gen: Gen, asked: Option<(u64, Instant)>, took: Duration, error: Option<String>,
+    query: String, focus_query: bool, deep: bool, deep_gen: Gen, deep_now: Option<(u64, bool, bool)>, kept: Vec<Entry>, rows: Rect,
+}
+
 struct App {
+    other: Option<Box<Half>>,
+    /// 今 App に入っているのは左(0)か右(1)か。操作しているのはどちらか
+    side: usize,
+    active: usize,
+    areas: [Rect; 2],
+    side_roll: f32,
+    want_split: bool,
     /// 選んでいるもの。pick はその中の「今いる行」
     marks: HashSet<PathBuf>,
     anchor: usize,
@@ -247,6 +278,12 @@ impl App {
         let watched = Arc::new(std::sync::Mutex::new(start.clone()));
         files::watch(watched.clone(), tx.clone(), wake.clone());
         let mut a = App {
+            other: None,
+            side: 0,
+            active: 0,
+            areas: [Rect::NOTHING; 2],
+            side_roll: 0.0,
+            want_split: false,
             marks: HashSet::new(),
             anchor: 0,
             cut: HashSet::new(),
@@ -320,6 +357,11 @@ impl App {
         }
         a.grid = a.conf.grid(&start);
         a.next = pick.into_iter().collect();
+        // 「--find 言葉」で開くと、下の階層まで探すところから始まる
+        let mut args = std::env::args().skip_while(|a| a != "--find").skip(1);
+        if let Some(q) = args.next() {
+            (a.query, a.deep) = (q, true);
+        }
         a.ask(start);
         a
     }
@@ -501,11 +543,18 @@ impl App {
             self.name_next = false;
             self.say(e, true);
         }
-        self.next = r.made.into_iter().filter(|p| p.parent() == Some(&self.dir)).collect();
-        if self.deep_now.is_some() {
-            self.query_changed();
-        } else {
-            self.catch_up();
+        for _ in 0..1 + self.other.is_some() as usize {
+            self.next = r.made.iter().filter(|p| p.parent() == Some(&self.dir)).cloned().collect();
+            if self.deep_now.is_some() {
+                self.query_changed();
+            } else {
+                self.catch_up();
+            }
+            self.flip();
+        }
+        if self.other.is_some() {
+            // 2回入れ替えて、元に戻っている
+            debug_assert_eq!(self.side, self.active);
         }
     }
     /// 今いる行を動かし、前の起点からそこまでを選ぶ
@@ -609,6 +658,48 @@ impl App {
         self.conf.save();
         self.enter = 0.0;
         self.way = 0.0;
+    }
+
+    // ---- 左右に並べる ----
+    /// 右に、同じ場所をもう1つ開く。もう並んでいれば、操作していないほうを閉じる
+    fn split(&mut self, ctx: &egui::Context) {
+        self.peek = false;
+        self.peek_t.to = 0.0;
+        if self.other.take().is_some() {
+            (self.side, self.active) = (0, 0);
+            self.areas = [Rect::NOTHING; 2];
+            return;
+        }
+        let watched = Arc::new(std::sync::Mutex::new(self.dir.clone()));
+        files::watch(watched.clone(), self.tx.clone(), self.wake.clone());
+        self.other = Some(Box::new(Half {
+            marks: HashSet::new(), anchor: 0, edit: None, band: None, next: vec![], name_next: false, quiet: false, stale: false, watched,
+            tabs: vec![Tab { dir: self.dir.clone(), back: vec![], ahead: vec![], spot: None }], tab: 0,
+            grid: self.grid, cols: 1, cell: vec2(1.0, ROW), pill_x: Spring::default(),
+            dir: self.dir.clone(), items: vec![], view: vec![], pick: None, pill: Spring::default(), glow: Spring::default(), scroll: Spring::default(),
+            enter: 0.0, way: 0.0, back: vec![], ahead: vec![], restore: None, by: self.by, down: self.down,
+            list_gen: Gen::default(), asked: None, took: Duration::ZERO, error: None,
+            query: String::new(), focus_query: false, deep: false, deep_gen: Gen::default(), deep_now: None, kept: vec![], rows: Rect::ZERO,
+        }));
+        (self.side, self.active) = (0, 0);
+        self.flip();
+        self.active = 1;
+        self.ask(self.dir.clone());
+        // 狭い窓のままだと見づらいので、画面に入るなら広げる
+        let (now, most) = ctx.input(|i| (i.viewport().inner_rect.map(|r| r.size()), i.viewport().monitor_size));
+        if let (Some(n), Some(m)) = (now, most) {
+            if n.x < 1240.0 && m.x > 1340.0 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(1280.0, n.y)));
+            }
+        }
+    }
+    fn hop(&mut self) {
+        if self.other.is_some() && self.edit.is_none() {
+            self.peek = false;
+            self.peek_t.to = 0.0;
+            self.flip();
+            self.active = self.side;
+        }
     }
 
     // ---- タブ ----
@@ -741,9 +832,31 @@ impl App {
 
     fn receive(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.rx.try_recv() {
+            // もう片方が頼んだものなら、そちらに渡す
+            let away = self.other.as_ref().is_some_and(|o| match &m {
+                Msg::Listed { gen, .. } => o.list_gen.is(*gen),
+                Msg::Found { gen, .. } => o.deep_gen.is(*gen),
+                _ => false,
+            });
+            if away {
+                self.flip();
+            }
+            self.take(m, ctx);
+            if away {
+                self.flip();
+            }
+        }
+    }
+    fn take(&mut self, m: Msg, ctx: &egui::Context) {
+        {
             match m {
                 Msg::Drives(d) => self.drives = d,
-                Msg::Changed(d) => self.stale |= d == self.dir,
+                Msg::Changed(d) => {
+                    self.stale |= d == self.dir;
+                    if let Some(o) = &mut self.other {
+                        o.stale |= d == o.dir;
+                    }
+                }
                 Msg::Did { undo, report } => self.did(undo, report),
                 Msg::Thumb { path, time, px, pic } => self.thumbs.put(ctx, path, time, px, pic),
                 Msg::Listed { gen, dir, result, took } if self.list_gen.is(gen) => {
@@ -889,6 +1002,8 @@ impl App {
                     let to = at.map_or(0, |i| if k == Key::ArrowRight { i + 1 } else { i.saturating_sub(1) });
                     if m.shift && free { self.extend(to, true) } else { self.choose(to, true) }
                 }
+                Key::Num3 if m.command => self.split(ctx),
+                Key::F6 => self.hop(),
                 Key::T if m.command && !self.peek => self.new_tab(self.dir.clone(), false),
                 Key::W if m.command => self.close_tab(self.tab, ctx),
                 Key::Tab if m.ctrl => {
@@ -962,7 +1077,17 @@ impl App {
             p.add(egui::Shape::line(pts, Stroke::new(2.2, k.main.gamma_multiply(a))));
         }
         p.text(at + vec2(32.0, 0.0), Align2::LEFT_CENTER, "すいすい", bold(17.0), k.text);
-        let mut y = r.top() + TOP + 8.0;
+        // 入りきらないときは、ホイールで送れる
+        let area = Rect::from_min_max(pos2(r.left(), r.top() + TOP), pos2(r.right(), r.bottom() - 78.0));
+        if ui.rect_contains_pointer(area) {
+            self.side_roll -= ui.input(|i| i.smooth_scroll_delta().y);
+        }
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(area).id_salt("places"));
+        inner.set_clip_rect(area);
+        let ui0 = ui;
+        let ui = &mut inner;
+        let begin = area.top() + 8.0 - self.side_roll;
+        let mut y = begin;
         let mut go = None;
         let mut tab = None;
         let mut zones = vec![];
@@ -972,18 +1097,43 @@ impl App {
             let a = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
             let b = ui.ctx().animate_bool_with_time(resp.id.with("on"), on, 0.16);
             ui.painter().rect_filled(rr, 9.0, k.raise.gamma_multiply((a * 0.6 + b).min(1.0)));
-            ui.painter().with_clip_rect(rr).text(pos2(rr.left() + 14.0, y + 17.0), Align2::LEFT_CENTER, name, if on { bold(14.0) } else { plain(14.0) }, k.text);
+            let mut job = egui::text::LayoutJob::simple_singleline(name.into(), if on { bold(14.0) } else { plain(14.0) }, k.text);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(rr.width() - 24.0);
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(pos2(rr.left() + 14.0, y + 17.0 - g.size().y / 2.0), g, k.text);
             if resp.clicked() {
                 go = Some(path.to_path_buf());
             }
             if resp.middle_clicked() {
                 tab = Some(path.to_path_buf());
             }
-            zones.push((rr, path.to_path_buf()));
+            zones.push((rr.intersect(area), path.to_path_buf()));
+            resp
         };
         for (n, d) in &self.places {
             row(ui, y, 34.0, n, d, *d == self.dir);
             y += 36.0;
+        }
+        let mut pin = None;
+        if !self.conf.pins.is_empty() {
+            y += 14.0;
+            ui.painter().text(pos2(r.left() + 24.0, y + 8.0), Align2::LEFT_CENTER, "ピン留め", plain(11.5), k.soft);
+            y += 22.0;
+            let n = self.conf.pins.len();
+            for (i, d) in self.conf.pins.iter().enumerate() {
+                let name = d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().into_owned());
+                let resp = row(ui, y, 34.0, &name, d, *d == self.dir).on_hover_text(d.display().to_string());
+                resp.context_menu(|ui| {
+                    ui.set_min_width(170.0);
+                    for (act, s, on) in [(0, "上へ", i > 0), (1, "下へ", i + 1 < n), (2, "ピン留めを外す", true)] {
+                        if ui.add_enabled(on, egui::Button::new(s)).clicked() {
+                            pin = Some((i, act));
+                            ui.close();
+                        }
+                    }
+                });
+                y += 36.0;
+            }
         }
         y += 20.0;
         for d in &self.drives {
@@ -999,6 +1149,16 @@ impl App {
             }
             y += 38.0;
         }
+        self.side_roll = self.side_roll.clamp(0.0, (y - begin - area.height() + 12.0).max(0.0));
+        if let Some((i, act)) = pin {
+            match act {
+                0 => self.conf.pins.swap(i, i - 1),
+                1 => self.conf.pins.swap(i, i + 1),
+                _ => drop(self.conf.pins.remove(i)),
+            }
+            self.conf.save();
+        }
+        let ui = ui0;
         self.zones.extend(zones);
         if let Some(d) = tab {
             self.new_tab(d, true);
@@ -1006,7 +1166,7 @@ impl App {
         // いちばん下に、版とアップデート
         let low = Rect::from_min_size(pos2(r.left() + 10.0, r.bottom() - 40.0), vec2(r.width() - 20.0, 30.0));
         let set = low.translate(vec2(0.0, -32.0));
-        if y < set.top() - 6.0 {
+        {
             let resp = ui.interact(set, ui.scope_id().with("settings"), Sense::click());
             if resp.hovered() {
                 ui.painter().rect_filled(set, 9.0, k.raise);
@@ -1016,7 +1176,7 @@ impl App {
                 self.settings = true;
             }
         }
-        if y < low.top() - 6.0 {
+        {
             let up = shell::updater();
             let resp = ui.interact(low, ui.scope_id().with("update"), if up.is_some() { Sense::click() } else { Sense::hover() });
             let on = up.is_some() && resp.hovered();
@@ -1035,46 +1195,67 @@ impl App {
 
     fn top(&mut self, ui: &mut egui::Ui, r: Rect, k: &Colors) {
         let y = r.center().y;
-        let x = r.left() + 28.0;
+        // 左右に並べたときなど、狭いときは減らす
+        let slim = r.width() < 640.0;
+        let mut x = r.left() + 28.0;
         if self.icon_button(ui, pos2(x, y), "戻る（Backspace）", !self.back.is_empty(), k, &[&[(2.5, -5.5), (-3.0, 0.0), (2.5, 5.5)]]) {
             self.step(false);
         }
-        if self.icon_button(ui, pos2(x + 36.0, y), "進む（Alt+→）", !self.ahead.is_empty(), k, &[&[(-2.5, -5.5), (3.0, 0.0), (-2.5, 5.5)]]) {
-            self.step(true);
+        if !slim {
+            x += 36.0;
+            if self.icon_button(ui, pos2(x, y), "進む（Alt+→）", !self.ahead.is_empty(), k, &[&[(-2.5, -5.5), (3.0, 0.0), (-2.5, 5.5)]]) {
+                self.step(true);
+            }
         }
-        if self.icon_button(ui, pos2(x + 72.0, y), "1つ上へ（Alt+↑）", self.dir.parent().is_some(), k, &[&[(-5.0, -0.5), (0.0, -5.5), (5.0, -0.5)], &[(0.0, -5.0), (0.0, 6.0)]]) {
+        x += 36.0;
+        if self.icon_button(ui, pos2(x, y), "1つ上へ（Alt+↑）", self.dir.parent().is_some(), k, &[&[(-5.0, -0.5), (0.0, -5.5), (5.0, -0.5)], &[(0.0, -5.0), (0.0, 6.0)]]) {
             self.up();
         }
-        if self.icon_button(ui, pos2(x + 108.0, y), "新しいタブ（Ctrl+T）", true, k, &[&[(-5.0, 0.0), (5.0, 0.0)], &[(0.0, -5.0), (0.0, 5.0)]]) {
-            self.new_tab(self.dir.clone(), false);
+        if !slim {
+            x += 36.0;
+            if self.icon_button(ui, pos2(x, y), "新しいタブ（Ctrl+T）", true, k, &[&[(-5.0, 0.0), (5.0, 0.0)], &[(0.0, -5.0), (0.0, 5.0)]]) {
+                self.new_tab(self.dir.clone(), false);
+            }
+        }
+        // 右端から順に。色と左右は、右側だけに置く
+        let mut e = r.right() - 28.0;
+        if self.other.is_none() || self.side == 1 {
+            let dark = ui.visuals().dark_mode;
+            let sun: &[&[(f32, f32)]] = &[&[(0.0, -4.0), (3.5, -2.0), (3.5, 2.0), (0.0, 4.0), (-3.5, 2.0), (-3.5, -2.0), (0.0, -4.0)], &[(0.0, -7.5), (0.0, -6.0)], &[(0.0, 7.5), (0.0, 6.0)], &[(-7.5, 0.0), (-6.0, 0.0)], &[(7.5, 0.0), (6.0, 0.0)]];
+            let moon: &[&[(f32, f32)]] = &[&[(1.5, -6.0), (-2.8, -4.6), (-5.0, -0.8), (-4.0, 3.4), (-0.4, 5.8), (3.6, 5.0), (5.8, 2.2), (2.4, 2.4), (-0.2, 0.2), (-0.4, -3.2), (1.5, -6.0)]];
+            if self.icon_button(ui, pos2(e, y), if dark { "明るい色にする" } else { "暗い色にする" }, true, k, if dark { sun } else { moon }) {
+                let t = if dark { egui::Theme::Light } else { egui::Theme::Dark };
+                ui.ctx().set_theme(t);
+                self.conf.dark = Some(!dark);
+                self.conf.save();
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::SetTheme(if dark { egui::SystemTheme::Light } else { egui::SystemTheme::Dark }));
+            }
+            e -= 36.0;
+            let two: &[&[(f32, f32)]] = &[&[(-6.5, -5.5), (6.5, -5.5), (6.5, 5.5), (-6.5, 5.5), (-6.5, -5.5)], &[(0.0, -5.5), (0.0, 5.5)]];
+            let one: &[&[(f32, f32)]] = &[&[(-6.5, -5.5), (6.5, -5.5), (6.5, 5.5), (-6.5, 5.5), (-6.5, -5.5)]];
+            if self.icon_button(ui, pos2(e, y), if self.other.is_some() { "1つに戻す（Ctrl+3）" } else { "左右に並べる（Ctrl+3）" }, true, k, if self.other.is_some() { one } else { two }) {
+                self.want_split = true;
+            }
+            e -= 36.0;
         }
         let grid: &[&[(f32, f32)]] = &[&[(-5.5, -5.5), (-1.5, -5.5), (-1.5, -1.5), (-5.5, -1.5), (-5.5, -5.5)], &[(1.5, -5.5), (5.5, -5.5), (5.5, -1.5), (1.5, -1.5), (1.5, -5.5)], &[(-5.5, 1.5), (-1.5, 1.5), (-1.5, 5.5), (-5.5, 5.5), (-5.5, 1.5)], &[(1.5, 1.5), (5.5, 1.5), (5.5, 5.5), (1.5, 5.5), (1.5, 1.5)]];
         let lines: &[&[(f32, f32)]] = &[&[(-6.0, -4.5), (6.0, -4.5)], &[(-6.0, 0.0), (6.0, 0.0)], &[(-6.0, 4.5), (6.0, 4.5)]];
-        if self.icon_button(ui, pos2(r.right() - 64.0, y), if self.grid { "一覧で見る（Ctrl+1）" } else { "絵で見る（Ctrl+2）" }, true, k, if self.grid { lines } else { grid }) {
+        if self.icon_button(ui, pos2(e, y), if self.grid { "一覧で見る（Ctrl+1）" } else { "絵で見る（Ctrl+2）" }, true, k, if self.grid { lines } else { grid }) {
             self.set_grid(!self.grid);
         }
-        let dark = ui.visuals().dark_mode;
-        let sun: &[&[(f32, f32)]] = &[&[(0.0, -4.0), (3.5, -2.0), (3.5, 2.0), (0.0, 4.0), (-3.5, 2.0), (-3.5, -2.0), (0.0, -4.0)], &[(0.0, -7.5), (0.0, -6.0)], &[(0.0, 7.5), (0.0, 6.0)], &[(-7.5, 0.0), (-6.0, 0.0)], &[(7.5, 0.0), (6.0, 0.0)]];
-        let moon: &[&[(f32, f32)]] = &[&[(1.5, -6.0), (-2.8, -4.6), (-5.0, -0.8), (-4.0, 3.4), (-0.4, 5.8), (3.6, 5.0), (5.8, 2.2), (2.4, 2.4), (-0.2, 0.2), (-0.4, -3.2), (1.5, -6.0)]];
-        if self.icon_button(ui, pos2(r.right() - 28.0, y), if dark { "明るい色にする" } else { "暗い色にする" }, true, k, if dark { sun } else { moon }) {
-            let t = if dark { egui::Theme::Light } else { egui::Theme::Dark };
-            ui.ctx().set_theme(t);
-            self.conf.dark = Some(!dark);
-            self.conf.save();
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::SetTheme(if dark { egui::SystemTheme::Light } else { egui::SystemTheme::Dark }));
-        }
+        e -= 24.0;
 
         // 検索
-        let w = (r.width() * 0.34).clamp(190.0, 340.0);
-        let s = Rect::from_min_size(pos2(r.right() - 88.0 - w, y - 17.0), vec2(w, 34.0));
-        let id = egui::Id::unique("query");
+        let w = if slim { (r.width() * 0.3).clamp(110.0, 200.0) } else { (r.width() * 0.32).clamp(190.0, 340.0) };
+        let s = Rect::from_min_size(pos2(e - w, y - 17.0), vec2(w, 34.0));
+        let id = egui::Id::unique(("query", self.side));
         let has = ui.memory(|m| m.has_focus(id));
         ui.painter().rect_filled(s, 10.0, k.raise);
         ui.painter().rect_stroke(s, 10.0, Stroke::new(if has { 1.6 } else { 1.0 }, if has { k.main } else { k.line }), egui::StrokeKind::Inside);
         let g = pos2(s.left() + 17.0, y - 1.0);
         ui.painter().circle_stroke(g, 4.6, Stroke::new(1.6, k.soft));
         look::stroke(ui.painter(), g, &[(3.4, 3.4), (6.6, 6.6)], 1.0, k.soft);
-        let chip = Rect::from_min_max(pos2(s.right() - 70.0, s.top() + 5.0), s.max - vec2(5.0, 5.0));
+        let chip = Rect::from_min_max(pos2(s.right() - if w < 180.0 { 34.0 } else { 70.0 }, s.top() + 5.0), s.max - vec2(5.0, 5.0));
         let field = Rect::from_min_max(pos2(s.left() + 32.0, s.top() + 1.0), pos2(chip.left() - 4.0, s.bottom() - 1.0));
         let edit = egui::TextEdit::singleline(&mut self.query)
             .id(id)
@@ -1108,14 +1289,14 @@ impl App {
         let c = ui.interact(chip, ui.scope_id().with("deep"), Sense::click()).on_hover_text("オンにすると、下の階層のフォルダーの中まで探します");
         let t = ui.ctx().animate_bool_with_time(c.id, self.deep, 0.16);
         ui.painter().rect_filled(chip, 7.0, k.hover.lerp_to_gamma(k.main, t));
-        ui.painter().text(chip.center(), Align2::CENTER_CENTER, "下の階層", plain(12.5), k.soft.lerp_to_gamma(k.back, t));
+        ui.painter().text(chip.center(), Align2::CENTER_CENTER, if w < 180.0 { "下" } else { "下の階層" }, plain(12.5), k.soft.lerp_to_gamma(k.back, t));
         if c.clicked() {
             self.deep = !self.deep;
             self.query_changed();
         }
 
         // 今いる場所。入りきらないときは手前から省く
-        let area = Rect::from_min_max(pos2(x + 136.0, r.top()), pos2(s.left() - 12.0, r.bottom()));
+        let area = Rect::from_min_max(pos2(x + 28.0, r.top()), pos2(s.left() - 12.0, r.bottom()));
         let mut parts: Vec<(String, PathBuf)> = self.dir.ancestors().map(|a| (a.file_name().map_or_else(|| a.display().to_string(), |n| n.to_string_lossy().into_owned()), a.to_path_buf())).collect();
         parts.reverse();
         let p = ui.painter().with_clip_rect(area);
@@ -1150,9 +1331,13 @@ impl App {
         }
     }
 
+    /// 日付を出す余裕がないか
+    fn slim(r: Rect) -> bool {
+        r.width() < 560.0
+    }
     fn columns(r: Rect) -> (f32, f32) {
         // 日付の左端と、大きさの右端
-        (r.right() - 250.0, r.right() - 26.0)
+        (r.right() - if Self::slim(r) { 92.0 } else { 250.0 }, r.right() - 26.0)
     }
     fn head(&mut self, ui: &mut egui::Ui, r: Rect, k: &Colors) {
         let (date, size) = Self::columns(r);
@@ -1162,6 +1347,10 @@ impl App {
             (Sort::Time, "更新日時", Rect::from_min_max(pos2(date, r.top()), pos2(date + 130.0, r.bottom())), Align2::LEFT_CENTER),
             (Sort::Size, "大きさ", Rect::from_min_max(pos2(date + 135.0, r.top()), pos2(size, r.bottom())), Align2::RIGHT_CENTER),
         ] {
+            let rr = if Self::slim(r) && s == Sort::Size { Rect::from_min_max(pos2(date, r.top()), pos2(size, r.bottom())) } else { rr };
+            if Self::slim(r) && s == Sort::Time {
+                continue;
+            }
             let resp = ui.interact(rr, ui.scope_id().with(("head", name)), Sense::click());
             let on = self.by == s;
             let col = if on || resp.hovered() { k.text } else { k.soft };
@@ -1185,6 +1374,12 @@ impl App {
     fn list(&mut self, ui: &mut egui::Ui, r: Rect, k: &Colors, dt: f32) -> bool {
         self.rows = r;
         self.fit(r);
+        if self.other.is_some() && self.error.is_none() {
+            // となりから、何もないところに落としても入る
+            self.zones.push((r, self.dir.clone()));
+        }
+        // 操作していないほうは、選んでいるものを控えめに見せる
+        let chosen = if self.side == self.active { k.pick } else { k.raise };
         let all = self.view.len().div_ceil(self.cols) as f32 * self.cell.y + 16.0;
         let most = (all - r.height()).max(0.0);
         let mut busy = false;
@@ -1260,7 +1455,7 @@ impl App {
             // 速く動くほど少し伸びる
             let long = if grid { 0.0 } else { (self.pill.v.abs() * 0.006).min(14.0) };
             let pr = line(0).translate(vec2(self.pill_x.x, self.pill.x)).expand2(vec2(0.0, long / 2.0));
-            p.rect_filled(pr, 9.0, k.pick.gamma_multiply(self.glow.x.clamp(0.0, 1.0)));
+            p.rect_filled(pr, 9.0, chosen.gamma_multiply(self.glow.x.clamp(0.0, 1.0)));
         }
         let (date, size) = Self::columns(r);
         let now = SystemTime::now();
@@ -1280,7 +1475,7 @@ impl App {
                 while !grid && i < self.view.len().min(first + count) && on(i) {
                     i += 1;
                 }
-                p.rect_filled(line(from).union(line(i - 1)), 9.0, k.pick.gamma_multiply(0.72));
+                p.rect_filled(line(from).union(line(i - 1)), 9.0, chosen.gamma_multiply(0.72));
             }
         }
         let mut done = None;
@@ -1335,7 +1530,7 @@ impl App {
             job.wrap = egui::text::TextWrapping::truncate_at_width((date - 14.0 - r.left() - 52.0).max(20.0));
             let g = q.layout_job(job);
             q.with_clip_rect(name.intersect(r)).galley(pos2(r.left() + 52.0 + dx, y - g.size().y / 2.0), g, k.text);
-            if let Some(t) = e.time {
+            if let Some(t) = e.time.filter(|_| !Self::slim(r)) {
                 q.text(pos2(date + dx, y), Align2::LEFT_CENTER, sys::when(t, now), plain(13.0), k.soft);
             }
             if !e.dir {
@@ -1392,7 +1587,8 @@ impl App {
                     self.glow.to = 0.0;
                 }
             }
-            ui.memory_mut(|m| m.surrender_focus(egui::Id::unique("query")));
+            let side = self.side;
+            ui.memory_mut(|m| m.surrender_focus(egui::Id::unique(("query", side))));
         }
         if let Some(p) = resp.middle_clicked().then_some(clicked).flatten().and_then(|i| self.path_at(i)).filter(|p| p.is_dir()) {
             self.new_tab(p, true);
@@ -1405,6 +1601,8 @@ impl App {
         let many = self.marks.len();
         let can = self.error.is_none();
         let folder = many == 1 && self.picked().is_some_and(|e| e.dir);
+        let two = self.other.is_some();
+        let pinned = self.targets().first().is_some_and(|p| self.conf.pins.contains(p));
         resp.context_menu(|ui| {
             ui.set_min_width(230.0);
             ui.spacing_mut().interact_size.y = 28.0;
@@ -1434,7 +1632,15 @@ impl App {
             row(ui, 10, "新しいフォルダー", "Ctrl+Shift+N", can);
             row(ui, 11, "元に戻す", "Ctrl+Z", !self.undo.is_empty());
             ui.separator();
+            if many > 0 && two {
+                row(ui, 15, "となりへ動かす", "", can);
+                row(ui, 16, "となりへ写す", "", can);
+                ui.separator();
+            }
             if many > 0 {
+                if folder {
+                    row(ui, 17, if pinned { "左のピン留めを外す" } else { "左にピン留め" }, "", true);
+                }
                 row(ui, 3, "エクスプローラーで表示", "", true);
                 row(ui, 4, "場所（パス）をコピー", "", true);
                 row(ui, 12, "プロパティ", "", many == 1);
@@ -1458,6 +1664,21 @@ impl App {
             (12, Some(p)) => shell::properties(&p, self.window),
             (13, _) => self.refresh(),
             (14, Some(p)) => self.new_tab(p, true),
+            (15 | 16, Some(_)) => {
+                let items = self.targets();
+                if let Some(to) = self.other.as_ref().map(|o| o.dir.clone()) {
+                    self.start(if act == 15 { Job::Move { items, to } } else { Job::Copy { items, to } });
+                }
+            }
+            (17, Some(p)) => {
+                if pinned {
+                    self.conf.pins.retain(|x| *x != p);
+                } else {
+                    self.conf.pins.push(p);
+                    self.say("左にピン留めしました。外すときは、そこで右クリック", false);
+                }
+                self.conf.save();
+            }
             _ => {}
         }
 
@@ -1923,6 +2144,26 @@ impl App {
     }
 }
 
+impl App {
+    /// 左か右の片方。1つだけのときは全部
+    fn half(&mut self, ui: &mut egui::Ui, mut main: Rect, k: &Colors, dt: f32) -> bool {
+        let side = self.side;
+        ui.push_id(("half", side), |ui| {
+            if self.tabs.len() > 1 {
+                self.strip(ui, Rect::from_min_size(main.min, vec2(main.width(), TABS)), k);
+                main.min.y += TABS;
+            }
+            let foot = Rect::from_min_max(pos2(main.left(), main.bottom() - FOOT), main.max);
+            let head = Rect::from_min_size(pos2(main.left(), main.top() + TOP), vec2(main.width(), HEAD));
+            self.top(ui, Rect::from_min_size(main.min, vec2(main.width(), TOP)), k);
+            self.head(ui, head, k);
+            let busy = self.list(ui, Rect::from_min_max(head.left_bottom(), foot.right_top()), k, dt);
+            self.foot(ui, foot, k);
+            busy
+        }).inner
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -1931,35 +2172,58 @@ impl eframe::App for App {
         self.receive(&ctx);
         let typing = ctx.egui_wants_keyboard_input();
         let menu = egui::Popup::is_any_open(&ctx);
+        // 押したほうを、操作するほうにする
+        if self.other.is_some() && !menu && !self.settings && !self.peek && self.asking.is_none() {
+            let press = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
+            if press.is_some_and(|p| self.areas[self.side ^ 1].contains(p)) {
+                self.flip();
+                self.active = self.side;
+            }
+        }
         if !menu && self.edit.is_none() && !self.settings {
             self.keys(&ctx, typing);
         }
-        // 名前を打っているときや、つかんでいるときは、読み直しを待つ
-        if self.stale && self.edit.is_none() && self.drag.is_none() && self.band.is_none() && self.asked.is_none() && !menu {
-            self.catch_up();
+        for _ in 0..2 {
+            // 名前を打っているときや、つかんでいるときは、読み直しを待つ
+            if self.stale && self.edit.is_none() && self.drag.is_none() && self.band.is_none() && self.asked.is_none() && !menu {
+                self.catch_up();
+            }
+            self.flip();
+        }
+        if std::mem::take(&mut self.want_split) {
+            self.split(&ctx);
         }
         self.zones.clear();
         let full = ui.max_rect();
-        let mut main = Rect::from_min_max(pos2(full.left() + SIDE, full.top()), full.max);
+        let main = Rect::from_min_max(pos2(full.left() + SIDE, full.top()), full.max);
         ui.painter().rect_filled(main, 0.0, k.back);
-        if self.tabs.len() > 1 {
-            self.strip(ui, Rect::from_min_size(main.min, vec2(main.width(), TABS)), &k);
-            main.min.y += TABS;
-        }
-        let foot = Rect::from_min_max(pos2(main.left(), main.bottom() - FOOT), main.max);
-        let head = Rect::from_min_size(pos2(main.left(), main.top() + TOP), vec2(main.width(), HEAD));
         self.side(ui, Rect::from_min_max(full.min, pos2(main.left(), full.bottom())), &k);
-        self.top(ui, Rect::from_min_size(main.min, vec2(main.width(), TOP)), &k);
-        self.head(ui, head, &k);
-        let mut busy = self.list(ui, Rect::from_min_max(head.left_bottom(), foot.right_top()), &k, dt);
-        self.foot(ui, foot, &k);
+        let mut busy = false;
+        let mut waiting = false;
+        if self.other.is_some() {
+            let mid = main.center().x.round();
+            self.areas = [Rect::from_min_max(main.min, pos2(mid, main.bottom())), Rect::from_min_max(pos2(mid + 1.0, main.top()), main.max)];
+            for _ in 0..2 {
+                let r = self.areas[self.side];
+                busy |= self.half(ui, r, &k, dt);
+                waiting |= self.asked.is_some();
+                self.flip();
+            }
+            ui.painter().vline(mid, main.y_range(), Stroke::new(1.0, k.line));
+            // 操作しているほうの上に、細い線
+            let a = self.areas[self.active];
+            ui.painter().rect_filled(Rect::from_min_size(a.min, vec2(a.width(), 2.0)), 0.0, k.main);
+        } else {
+            busy |= self.half(ui, main, &k, dt);
+            waiting = self.asked.is_some();
+        }
         self.toast(ui, main, &k);
         busy |= self.drops(ui, full, &k);
         self.options(&ctx, &k);
         busy |= self.peek(ui, full, &k, dt);
         if busy {
             ctx.request_repaint();
-        } else if self.asked.is_some() {
+        } else if waiting {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
         let title = format!("{} - すいすい", self.dir.file_name().map_or_else(|| self.dir.display().to_string(), |n| n.to_string_lossy().into_owned()));

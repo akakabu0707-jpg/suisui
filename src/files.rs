@@ -56,7 +56,11 @@ pub enum Msg {
 pub struct Gen(Arc<AtomicU64>);
 impl Gen {
     pub fn next(&self) -> u64 {
-        self.0.fetch_add(1, Relaxed) + 1
+        // 番号は全体で1つの通し番号。どの画面が頼んだものか、番号だけで分かる
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let n = LAST.fetch_add(1, Relaxed) + 1;
+        self.0.store(n, Relaxed);
+        n
     }
     pub fn is(&self, g: u64) -> bool {
         self.0.load(Relaxed) == g
@@ -187,6 +191,10 @@ pub fn watch(at: Arc<std::sync::Mutex<PathBuf>>, tx: Sender<Msg>, wake: Wake) {
         let mut was: Option<(PathBuf, Option<SystemTime>)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(700));
+            // 見せる側がもうないなら終わる（左右に並べるのをやめたとき）
+            if Arc::strong_count(&at) == 1 {
+                return;
+            }
             let d = at.lock().map(|d| d.clone()).unwrap_or_default();
             let t = std::fs::metadata(&d).and_then(|m| m.modified()).ok();
             let now = Some((d.clone(), t));

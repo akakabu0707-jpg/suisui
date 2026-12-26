@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 pub struct Conf {
     /// 絵で並べるかどうかを、自分で決めたフォルダー
     pub grid: HashMap<PathBuf, bool>,
+    /// 左に留めたフォルダー
+    pub pins: Vec<PathBuf>,
     pub tile: f32,
     pub dark: Option<bool>,
 }
@@ -16,11 +18,12 @@ impl Conf {
         Conf::read(&file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default())
     }
     fn read(s: &str) -> Conf {
-        let mut c = Conf { grid: HashMap::new(), tile: 148.0, dark: None };
+        let mut c = Conf { grid: HashMap::new(), pins: vec![], tile: 148.0, dark: None };
         for l in s.lines() {
             match l.split_once('=') {
                 Some(("grid", p)) => drop(c.grid.insert(p.into(), true)),
                 Some(("list", p)) => drop(c.grid.insert(p.into(), false)),
+                Some(("pin", p)) => c.pins.push(p.into()),
                 Some(("tile", v)) => c.tile = v.parse().ok().filter(|v: &f32| v.is_finite()).unwrap_or(148.0).clamp(88.0, 288.0),
                 Some(("dark", v)) => c.dark = Some(v == "1"),
                 _ => {}
@@ -33,6 +36,7 @@ impl Conf {
         if let Some(d) = self.dark {
             s += &format!("dark={}\n", d as u8);
         }
+        self.pins.iter().for_each(|p| s += &format!("pin={}\n", p.display()));
         let mut v: Vec<_> = self.grid.iter().collect();
         v.sort();
         v.iter().for_each(|(p, g)| s += &format!("{}={}\n", if **g { "grid" } else { "list" }, p.display()));
@@ -60,9 +64,10 @@ mod tests {
     use super::*;
     #[test]
     fn round_trip() {
-        let mut c = Conf::read("tile=999\ndark=1\ngrid=/a=b/素材\nlist=/c\nごみ\ntile");
+        let mut c = Conf::read("tile=999\ndark=1\ngrid=/a=b/素材\nlist=/c\npin=/z\npin=/a\nごみ\ntile");
         assert_eq!((c.tile, c.dark), (288.0, Some(true)));
         c.tile = 120.0;
+        assert_eq!(Conf::read(&c.text()).pins, [Path::new("/z"), Path::new("/a")]);
         let d = Conf::read(&c.text());
         assert_eq!((d.tile, d.dark, d.grid(Path::new("/a=b/素材")), d.grid(Path::new("/c"))), (120.0, Some(true), true, false));
     }
