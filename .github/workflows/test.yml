@@ -10,3 +10,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test --release --locked -- --test-threads=1 --nocapture
+      - run: cargo build --release --locked
+      - name: アイコンと名前が付いているか
+        shell: pwsh
+        run: |
+          $f = (Get-Item target/release/suisui.exe).FullName
+          $v = (Get-Item $f).VersionInfo
+          "$($v.FileDescription) $($v.FileVersion)"
+          if ($v.FileDescription -ne "すいすい") { throw "名前が付いていません" }
+          Add-Type -AssemblyName System.Drawing
+          $b = [System.Drawing.Icon]::ExtractAssociatedIcon($f).ToBitmap()
+          $c = $b.GetPixel(16, 24)
+          "まんなか下の色: $c"
+          if ($c.A -lt 200) { throw "アイコンが付いていません" }

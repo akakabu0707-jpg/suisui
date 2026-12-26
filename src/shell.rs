@@ -173,6 +173,10 @@ mod os {
             }
         };
         let _ = make();
+        // 前のアイコンを覚えたままにならないように、exeが変わったことを知らせる
+        if let Ok(me) = std::env::current_exe() {
+            unsafe { SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSHNOWAIT, Some(HSTRING::from(me.as_os_str()).as_ptr() as _), None) };
+        }
     }
 }
 
