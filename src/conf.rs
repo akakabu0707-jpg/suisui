@@ -9,22 +9,55 @@ pub struct Conf {
     pub pins: Vec<PathBuf>,
     pub tile: f32,
     pub dark: Option<bool>,
+    /// 左と上を透かす
+    pub glass: bool,
 }
 fn file() -> Option<PathBuf> {
     Some(dirs::data_local_dir()?.join("Suisui").join("settings.txt"))
+}
+fn mark() -> Option<PathBuf> {
+    Some(file()?.with_file_name("glass-try"))
+}
+/// 透かして開いてよいか。前に、開く途中でそのまま落ちていたら、もう透かさない
+pub fn try_glass() -> bool {
+    if !Conf::load().glass {
+        return false;
+    }
+    let Some(m) = mark() else { return true };
+    if let Ok(t) = std::fs::metadata(&m).and_then(|m| m.modified()) {
+        // すぐ前の印は、同時に開いているほかの窓のもの
+        if t.elapsed().map_or(true, |t| t.as_secs() > 10) {
+            no_glass();
+            return false;
+        }
+    }
+    let _ = std::fs::create_dir_all(m.parent().unwrap_or(Path::new(".")));
+    let _ = std::fs::write(&m, "");
+    true
+}
+/// ちゃんと開けた
+pub fn fine() {
+    let _ = mark().map(std::fs::remove_file);
+}
+pub fn no_glass() {
+    let mut c = Conf::load();
+    c.glass = false;
+    c.save();
+    fine();
 }
 impl Conf {
     pub fn load() -> Conf {
         Conf::read(&file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default())
     }
     fn read(s: &str) -> Conf {
-        let mut c = Conf { grid: HashMap::new(), pins: vec![], tile: 148.0, dark: None };
+        let mut c = Conf { grid: HashMap::new(), pins: vec![], tile: 148.0, dark: None, glass: true };
         for l in s.lines() {
             match l.split_once('=') {
                 Some(("grid", p)) => drop(c.grid.insert(p.into(), true)),
                 Some(("list", p)) => drop(c.grid.insert(p.into(), false)),
                 Some(("pin", p)) => c.pins.push(p.into()),
                 Some(("tile", v)) => c.tile = v.parse().ok().filter(|v: &f32| v.is_finite()).unwrap_or(148.0).clamp(88.0, 288.0),
+                Some(("glass", v)) => c.glass = v == "1",
                 Some(("dark", v)) => c.dark = Some(v == "1"),
                 _ => {}
             }
@@ -35,6 +68,9 @@ impl Conf {
         let mut s = format!("tile={}\n", self.tile);
         if let Some(d) = self.dark {
             s += &format!("dark={}\n", d as u8);
+        }
+        if !self.glass {
+            s += "glass=0\n";
         }
         self.pins.iter().for_each(|p| s += &format!("pin={}\n", p.display()));
         let mut v: Vec<_> = self.grid.iter().collect();
@@ -68,6 +104,9 @@ mod tests {
         assert_eq!((c.tile, c.dark), (288.0, Some(true)));
         c.tile = 120.0;
         assert_eq!(Conf::read(&c.text()).pins, [Path::new("/z"), Path::new("/a")]);
+        assert!(Conf::read(&c.text()).glass);
+        c.glass = false;
+        assert!(!Conf::read(&c.text()).glass);
         let d = Conf::read(&c.text());
         assert_eq!((d.tile, d.dark, d.grid(Path::new("/a=b/素材")), d.grid(Path::new("/c"))), (120.0, Some(true), true, false));
     }

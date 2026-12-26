@@ -16,6 +16,13 @@ pub struct Colors {
     pub folder_back: Color32,
     pub sheet: Color32,
 }
+impl Colors {
+    /// ガラスのときのタイトルバー。ぼけた景色がまざった色に近づける
+    pub fn bar(&self) -> [u8; 3] {
+        let m = if self.side.r() < 128 { 0x2c } else { 0xf6 };
+        [self.side.r(), self.side.g(), self.side.b()].map(|v| (v as f32 * 0.62 + m as f32 * 0.38) as u8)
+    }
+}
 const fn c(x: u32) -> Color32 {
     Color32::from_rgb((x >> 16) as u8, (x >> 8) as u8, x as u8)
 }
@@ -47,6 +54,21 @@ pub const LIGHT: Colors = Colors {
     folder_back: c(0xd18f17),
     sheet: c(0xffffff),
 };
+
+/// 画面のほうに、透け具合を持つ場所があるか
+pub fn clear(cc: &eframe::CreationContext) -> bool {
+    use eframe::glow::HasContext;
+    let Some(gl) = &cc.gl else { return false };
+    let bits = unsafe {
+        let a = gl.get_framebuffer_attachment_parameter_i32(0x8D40, 0x0402, 0x8215); // GL_BACK_LEFT, ALPHA_SIZE
+        let b = gl.get_parameter_i32(0x0D55); // GL_ALPHA_BITS
+        for _ in 0..8 {
+            gl.get_error();
+        }
+        a.max(b)
+    };
+    bits >= 8
+}
 
 /// 行き過ぎずに止まるばね。途中で行き先が変わっても、速さを保ったまま向きを変える。
 #[derive(Clone, Copy, Default)]

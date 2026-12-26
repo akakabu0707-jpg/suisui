@@ -93,6 +93,49 @@ mod os {
         unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on as *mut _ as _, 0) };
         on != 0
     }
+    /// 窓の後ろを、Windowsのすりガラスにする。使えないWindowsでは false で、何も変わらない
+    pub fn glass(h: isize, on: bool, dark: bool, bar: [u8; 3]) -> bool {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::*;
+        use windows::Win32::UI::Shell::SetWindowSubclass;
+        if h == 0 {
+            return false;
+        }
+        let h = HWND(h as _);
+        unsafe {
+            let d = windows::core::BOOL::from(dark);
+            let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &d as *const _ as _, 4);
+            // タイトルバーも、下とつながって見える色に
+            let bar = u32::from_le_bytes([bar[0], bar[1], bar[2], 0]);
+            let _ = DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR, &bar as *const _ as _, 4);
+            // 「透明効果」がオフなら、灰色がまざるだけなので、はじめから色で塗る
+            let on = on && clear_allowed();
+            let kind = if on { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE };
+            let ok = DwmSetWindowAttribute(h, DWMWA_SYSTEMBACKDROP_TYPE, &kind as *const _ as _, 4).is_ok();
+            if ok && on {
+                let _ = SetWindowSubclass(h, Some(keep), 7, 0);
+            }
+            ok && on
+        }
+    }
+    fn clear_allowed() -> bool {
+        use windows::core::w;
+        use windows::Win32::System::Registry::*;
+        let (mut v, mut n) = (1u32, 4u32);
+        unsafe {
+            let _ = RegGetValueW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("EnableTransparency"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut n));
+        }
+        v != 0
+    }
+    /// ほかの窓を使っている間も、同じ見た目のままにする。何もしないと、Windowsがガラスをただの色に変えてしまう
+    unsafe extern "system" fn keep(h: windows::Win32::Foundation::HWND, m: u32, w: windows::Win32::Foundation::WPARAM, l: windows::Win32::Foundation::LPARAM, _: usize, _: usize) -> windows::Win32::Foundation::LRESULT {
+        use windows::Win32::Foundation::WPARAM;
+        let r = windows::Win32::UI::Shell::DefSubclassProc(h, m, w, l);
+        if m == WM_NCACTIVATE && w.0 == 0 {
+            windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(h, m, WPARAM(1), l);
+        }
+        r
+    }
     pub fn alert(s: &str) {
         let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
         unsafe { MessageBoxW(std::ptr::null_mut(), w(s).as_ptr(), w("すいすい").as_ptr(), MB_OK | MB_ICONERROR) };
@@ -134,6 +177,9 @@ mod os {
     }
     pub fn lively() -> bool {
         true
+    }
+    pub fn glass(_: isize, _: bool, _: bool, _: [u8; 3]) -> bool {
+        std::env::var_os("SUISUI_GLASS").is_some()
     }
     pub fn alert(s: &str) {
         eprintln!("{s}");
