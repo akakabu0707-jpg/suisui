@@ -1,12 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! すいすい：軽くて滑らかな、見る・探す・開くだけのファイラー。
+//! すいすい：軽くて滑らかなファイラー。
 mod files;
 mod look;
+mod ops;
+mod shell;
 mod sys;
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use files::{Entry, Gen, Msg, Preview, Sort, Wake};
 use look::{Colors, Spring};
+use ops::{Job, Kind};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -31,7 +35,49 @@ enum Shown {
     None(&'static str),
 }
 
+struct Toast {
+    text: String,
+    bad: bool,
+    /// 「元に戻す」を付ける
+    undo: bool,
+    at: Instant,
+}
+struct Edit {
+    path: PathBuf,
+    text: String,
+    fresh: bool,
+}
+/// 窓の中でのドラッグ
+struct Drag {
+    items: Vec<PathBuf>,
+}
+
 struct App {
+    /// 選んでいるもの。pick はその中の「今いる行」
+    marks: HashSet<PathBuf>,
+    anchor: usize,
+    /// 切り取ったもの。貼り付けるまで薄く見せる
+    cut: HashSet<PathBuf>,
+    undo: Vec<ops::Done>,
+    working: usize,
+    toast: Option<Toast>,
+    edit: Option<Edit>,
+    drag: Option<Drag>,
+    /// 囲んで選ぶ。始めた場所と、始める前に選んでいたもの
+    band: Option<(Pos2, HashSet<PathBuf>)>,
+    /// ほかのアプリから落とされたもの。動かすか写すかを聞いている
+    asking: Option<(Vec<PathBuf>, PathBuf)>,
+    /// 落とせる場所
+    zones: Vec<(Rect, PathBuf)>,
+    /// 読み直したら選ぶもの
+    next: Vec<PathBuf>,
+    /// 作ったばかりのフォルダーの名前を、すぐ付けられるように
+    name_next: bool,
+    /// 場所を動かさずに静かに読み直しているところ
+    quiet: bool,
+    stale: bool,
+    watched: Arc<std::sync::Mutex<PathBuf>>,
+    window: isize,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     wake: Wake,
@@ -153,7 +199,33 @@ impl App {
             let _ = t.send(Msg::Drives(sys::drives()));
             w();
         });
+        let window = {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            match cc.window_handle().map(|h| h.as_raw()) {
+                Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+                _ => 0,
+            }
+        };
+        let watched = Arc::new(std::sync::Mutex::new(start.clone()));
+        files::watch(watched.clone(), tx.clone(), wake.clone());
         let mut a = App {
+            marks: HashSet::new(),
+            anchor: 0,
+            cut: HashSet::new(),
+            undo: vec![],
+            working: 0,
+            toast: None,
+            edit: None,
+            drag: None,
+            band: None,
+            asking: None,
+            zones: vec![],
+            next: vec![],
+            name_next: false,
+            quiet: false,
+            stale: false,
+            watched,
+            window,
             tx,
             rx,
             wake,
@@ -239,6 +311,156 @@ impl App {
         self.way = 0.0;
         self.ask(self.dir.clone());
     }
+    /// ほかで変わったものを、見ている場所はそのままで取り込む
+    fn catch_up(&mut self) {
+        self.stale = false;
+        if self.deep_now.is_some() {
+            return;
+        }
+        self.quiet = true;
+        self.refresh();
+    }
+
+    // ---- ファイル操作（実際に手を加えるのは ops.rs） ----
+    fn targets(&self) -> Vec<PathBuf> {
+        if self.marks.is_empty() {
+            return vec![];
+        }
+        self.view.iter().map(|i| &self.items[*i as usize].path).filter(|p| self.marks.contains(*p)).cloned().collect()
+    }
+    fn say(&mut self, text: impl Into<String>, bad: bool) {
+        self.toast = Some(Toast { text: text.into(), bad, undo: false, at: Instant::now() });
+    }
+    fn start(&mut self, job: Job) {
+        let undo = matches!(job, Job::Undo(_));
+        self.working += 1;
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        ops::start(job, self.window, move |report| {
+            let _ = tx.send(Msg::Did { undo, report });
+            wake();
+        });
+    }
+    fn trash(&mut self) {
+        let items = self.targets();
+        if !items.is_empty() {
+            self.start(Job::Trash { items });
+        }
+    }
+    fn undo(&mut self) {
+        if self.working > 0 {
+            return self.say("今の作業が終わってから、元に戻せます", false);
+        }
+        match self.undo.pop() {
+            Some(d) => self.start(Job::Undo(d)),
+            None => self.say("元に戻すことはありません", false),
+        }
+    }
+    fn copy(&mut self, cut: bool) {
+        let items = self.targets();
+        if items.is_empty() {
+            return;
+        }
+        if shell::copy(&items, cut) {
+            self.say(format!("{}個を{}", items.len(), if cut { "切り取りました。貼り付けると動きます" } else { "コピーしました" }), false);
+            self.cut = if cut { items.into_iter().collect() } else { HashSet::new() };
+        } else {
+            self.say("ほかのアプリがクリップボードを使っているので、もう一度試してください", true);
+        }
+    }
+    fn paste(&mut self) {
+        if self.error.is_some() {
+            return;
+        }
+        let Some((items, cut)) = shell::paste() else { return };
+        let to = self.dir.clone();
+        if cut {
+            shell::forget();
+            self.cut.clear();
+            self.start(Job::Move { items, to });
+        } else {
+            self.start(Job::Copy { items, to });
+        }
+    }
+    fn make(&mut self) {
+        if self.error.is_none() {
+            let name = ops::free_name(&self.dir, "新しいフォルダー");
+            self.name_next = true;
+            self.start(Job::Make { dir: self.dir.clone(), name });
+        }
+    }
+    fn rename(&mut self) {
+        if let Some(e) = self.picked() {
+            self.edit = Some(Edit { path: e.path.clone(), text: e.name.clone(), fresh: true });
+        }
+    }
+    fn renamed(&mut self) {
+        let Some(e) = self.edit.take() else { return };
+        let old = e.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let name = e.text.trim_end().to_string();
+        if name == old {
+            return;
+        }
+        if let Some(w) = ops::bad_name(&name) {
+            return self.say(w, true);
+        }
+        self.start(Job::Rename { item: e.path, name });
+    }
+    /// 落とす先が同じドライブなら動かす、違うドライブなら写す。エクスプローラーと同じ
+    fn moves(&self, items: &[PathBuf], to: &Path, m: egui::Modifiers) -> bool {
+        let drive = |p: &Path| p.components().next().map(|c| c.as_os_str().to_string_lossy().to_lowercase());
+        !m.ctrl && (m.shift || items.iter().all(|p| drive(p) == drive(to)))
+    }
+    fn did(&mut self, undo: bool, r: ops::Report) {
+        self.working = self.working.saturating_sub(1);
+        if let Some(d) = r.done.filter(|_| !undo) {
+            let n = d.pairs.len();
+            let one = d.pairs[0].1.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let was = d.pairs[0].0.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let what = if n == 1 { format!("「{}」", if d.kind == Kind::Trash { &was } else { &one }) } else { format!("{n}個") };
+            let mut text = match d.kind {
+                Kind::Copy => format!("{what}を写しました"),
+                Kind::Move => format!("{what}を動かしました"),
+                Kind::Trash => format!("{what}をごみ箱に入れました"),
+                Kind::Make => "フォルダーを作りました".into(),
+                Kind::Rename if files::ext(&was) != files::ext(&one) => format!("名前を「{one}」にしました（拡張子が変わりました）"),
+                Kind::Rename => format!("名前を「{one}」にしました"),
+            };
+            if r.mixed > 0 {
+                text += &format!("（置き換えた{}個は戻せません）", r.mixed);
+            }
+            self.toast = Some(Toast { text, bad: false, undo: true, at: Instant::now() });
+            self.undo.push(d);
+            if self.undo.len() > 50 {
+                self.undo.remove(0);
+            }
+        } else if undo && r.error.is_none() {
+            self.say("元に戻しました", false);
+        } else if r.mixed > 0 {
+            self.say(format!("{}個を置き換えました（元には戻せません）", r.mixed), false);
+        }
+        if let Some(e) = r.error {
+            self.name_next = false;
+            self.say(e, true);
+        }
+        self.next = r.made.into_iter().filter(|p| p.parent() == Some(&self.dir)).collect();
+        if self.deep_now.is_some() {
+            self.query_changed();
+        } else {
+            self.catch_up();
+        }
+    }
+    /// 今いる行を動かし、前の起点からそこまでを選ぶ
+    fn extend(&mut self, i: usize, reveal: bool) {
+        let a = self.anchor.min(self.view.len().saturating_sub(1));
+        self.choose(i, reveal);
+        self.anchor = a;
+        let Some(b) = self.pick else { return };
+        self.marks = self.view[a.min(b)..=a.max(b)].iter().map(|i| self.items[*i as usize].path.clone()).collect();
+    }
+    fn path_at(&self, i: usize) -> Option<PathBuf> {
+        Some(self.items[*self.view.get(i)? as usize].path.clone())
+    }
+
     fn picked(&self) -> Option<&Entry> {
         self.items.get(*self.view.get(self.pick?)? as usize)
     }
@@ -274,6 +496,10 @@ impl App {
             })
             .collect();
         self.pick = keep.and_then(|p| self.view.iter().position(|i| self.items[*i as usize].path == p));
+        if !self.marks.is_empty() {
+            let here = std::mem::take(&mut self.marks);
+            self.marks = self.view.iter().map(|i| &self.items[*i as usize].path).filter(|p| here.contains(*p)).cloned().collect();
+        }
         self.glow.to = if self.pick.is_some() { 1.0 } else { 0.0 };
         if let Some(i) = self.pick {
             self.pill.jump(i as f32 * ROW);
@@ -303,6 +529,8 @@ impl App {
         self.glow.to = 1.0;
         let new = self.pick != Some(i);
         self.pick = Some(i);
+        self.anchor = i;
+        self.marks = self.path_at(i).into_iter().collect();
         if reveal {
             let h = self.rows.height().max(ROW * 3.0);
             if y < self.scroll.to + ROW * 0.5 {
@@ -336,6 +564,15 @@ impl App {
         }
     }
     fn open(&mut self) {
+        let all = self.targets();
+        if all.len() > 1 {
+            // まとめて開くのは、うっかりしやすいので控えめに
+            if all.len() > 15 {
+                return self.say("一度に開けるのは15個までです", true);
+            }
+            all.iter().filter(|p| !p.is_dir()).for_each(|p| sys::open(p));
+            return;
+        }
         let Some(e) = self.picked().cloned() else { return };
         if e.dir {
             self.peek = false;
@@ -350,10 +587,20 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Drives(d) => self.drives = d,
+                Msg::Changed(d) => self.stale |= d == self.dir,
+                Msg::Did { undo, report } => self.did(undo, report),
                 Msg::Listed { gen, dir, result, took } if self.list_gen.is(gen) => {
                     self.asked = None;
                     self.took = took;
                     let moved = dir != self.dir;
+                    let quiet = std::mem::take(&mut self.quiet) && !moved;
+                    if moved {
+                        self.edit = None;
+                        self.marks.clear();
+                        if let Ok(mut w) = self.watched.lock() {
+                            *w = dir.clone();
+                        }
+                    }
                     self.dir = dir;
                     self.deep_gen.next();
                     self.deep_now = None;
@@ -376,11 +623,24 @@ impl App {
                     files::sort(&mut self.items, self.by, self.down);
                     let spot = self.restore.take();
                     self.pick = None;
+                    let (at, v) = (self.scroll.x, self.scroll.v);
                     self.filter(spot.as_ref().and_then(|s| s.pick.clone()));
                     self.scroll.jump(spot.map_or(0.0, |s| s.scroll));
-                    if let Some(i) = self.pick {
+                    if quiet {
+                        // 見ている場所も、選んでいるものも変えない
+                        (self.scroll.x, self.scroll.v) = (at, v);
+                    } else if let Some(i) = self.pick {
                         self.choose(i, true);
                         self.scroll.jump(self.scroll.to);
+                    }
+                    let next = std::mem::take(&mut self.next);
+                    let got: Vec<usize> = (0..self.view.len()).filter(|i| next.contains(&self.items[self.view[*i] as usize].path)).collect();
+                    if let Some(i) = got.first() {
+                        self.choose(*i, true);
+                        self.marks = got.iter().filter_map(|i| self.path_at(*i)).collect();
+                        if std::mem::take(&mut self.name_next) {
+                            self.rename();
+                        }
                     }
                     if !self.query.trim().is_empty() && self.deep {
                         self.query_changed();
@@ -419,29 +679,59 @@ impl App {
         let page = ((self.rows.height() / ROW) as usize).max(2) - 1;
         let mut acts: Vec<(Key, egui::Modifiers)> = vec![];
         let mut typed = String::new();
+        let (mut copy, mut cut, mut shift_del, mut paste) = (false, false, false, false);
         ctx.input(|i| {
             for e in &i.events {
                 match e {
                     egui::Event::Key { key, pressed: true, modifiers, .. } => acts.push((*key, *modifiers)),
                     egui::Event::Text(t) if !typing => typed.push_str(t),
+                    egui::Event::Copy if !typing => copy = true,
+                    // Shift+Deleteも「切り取り」として届く
+                    egui::Event::Cut if !typing => if i.modifiers.shift { shift_del = true } else { cut = true },
+                    egui::Event::Paste(_) | egui::Event::PasteImage(_) if !typing => paste = true,
                     egui::Event::PointerButton { button: egui::PointerButton::Extra1, pressed: true, .. } => acts.push((Key::ArrowLeft, egui::Modifiers::ALT)),
                     egui::Event::PointerButton { button: egui::PointerButton::Extra2, pressed: true, .. } => acts.push((Key::ArrowRight, egui::Modifiers::ALT)),
                     _ => {}
                 }
             }
         });
+        paste |= shell::paste_key() && !typing;
+        if !self.peek {
+            if copy || cut {
+                self.copy(cut);
+            }
+            if shift_del {
+                self.trash();
+            }
+            if paste {
+                self.paste();
+            }
+        }
         for (k, m) in acts {
             let at = self.pick;
+            let free = !typing && !self.peek;
             match k {
                 Key::ArrowLeft if m.alt => self.step(false),
                 Key::ArrowRight if m.alt => self.step(true),
                 Key::ArrowUp if m.alt => self.up(),
-                Key::ArrowDown => self.choose(at.map_or(0, |i| i + 1), true),
-                Key::ArrowUp => self.choose(at.map_or(0, |i| i.saturating_sub(1)), true),
-                Key::PageDown => self.choose(at.unwrap_or(0) + page, true),
-                Key::PageUp => self.choose(at.unwrap_or(0).saturating_sub(page), true),
-                Key::Home if !typing => self.choose(0, true),
-                Key::End if !typing => self.choose(usize::MAX, true),
+                Key::ArrowDown | Key::ArrowUp | Key::PageDown | Key::PageUp | Key::Home | Key::End if !typing || !matches!(k, Key::Home | Key::End) => {
+                    let to = match k {
+                        Key::ArrowDown => at.map_or(0, |i| i + 1),
+                        Key::ArrowUp => at.map_or(0, |i| i.saturating_sub(1)),
+                        Key::PageDown => at.unwrap_or(0) + page,
+                        Key::PageUp => at.unwrap_or(0).saturating_sub(page),
+                        Key::Home => 0,
+                        _ => usize::MAX,
+                    };
+                    if m.shift && free { self.extend(to, true) } else { self.choose(to, true) }
+                }
+                Key::A if m.command && free => {
+                    self.marks = self.view.iter().map(|i| self.items[*i as usize].path.clone()).collect();
+                }
+                Key::Delete if free && !m.any() => self.trash(),
+                Key::F2 if free => self.rename(),
+                Key::Z if m.command && free => self.undo(),
+                Key::N if m.command && m.shift && free => self.make(),
                 Key::Enter if !typing => self.open(),
                 Key::Backspace if !typing => self.step(false),
                 Key::Space if !typing => self.toggle_peek(),
@@ -453,7 +743,9 @@ impl App {
                     self.filter(keep);
                 }
                 Key::Escape => {
-                    if self.peek {
+                    if self.asking.take().is_some() {
+                    } else if self.drag.take().is_some() || self.band.take().is_some() {
+                    } else if self.peek {
                         self.toggle_peek();
                     } else if !self.query.is_empty() {
                         self.query.clear();
@@ -497,6 +789,7 @@ impl App {
         p.text(at + vec2(32.0, 0.0), Align2::LEFT_CENTER, "すいすい", bold(17.0), k.text);
         let mut y = r.top() + TOP + 8.0;
         let mut go = None;
+        let mut zones = vec![];
         let mut row = |ui: &mut egui::Ui, y: f32, h: f32, name: &str, path: &Path, on: bool| {
             let rr = Rect::from_min_size(pos2(r.left() + 10.0, y), vec2(r.width() - 20.0, h));
             let resp = ui.interact(rr, ui.scope_id().with(("side", path)), Sense::click());
@@ -507,6 +800,7 @@ impl App {
             if resp.clicked() {
                 go = Some(path.to_path_buf());
             }
+            zones.push((rr, path.to_path_buf()));
         };
         for (n, d) in &self.places {
             row(ui, y, 34.0, n, d, *d == self.dir);
@@ -525,6 +819,21 @@ impl App {
                 y += 12.0;
             }
             y += 38.0;
+        }
+        self.zones.extend(zones);
+        // いちばん下に、版とアップデート
+        let low = Rect::from_min_size(pos2(r.left() + 10.0, r.bottom() - 40.0), vec2(r.width() - 20.0, 30.0));
+        if y < low.top() - 6.0 {
+            let up = shell::updater();
+            let resp = ui.interact(low, ui.scope_id().with("update"), if up.is_some() { Sense::click() } else { Sense::hover() });
+            let on = up.is_some() && resp.hovered();
+            if on {
+                ui.painter().rect_filled(low, 9.0, k.raise);
+            }
+            ui.painter().text(pos2(low.left() + 14.0, low.center().y), Align2::LEFT_CENTER, if on { "アップデートする" } else { concat!("すいすい ", env!("CARGO_PKG_VERSION")) }, plain(12.5), if on { k.text } else { k.soft });
+            if let (true, Some(u)) = (resp.clicked(), up) {
+                sys::open(&u);
+            }
         }
         if let Some(d) = go {
             self.go(d);
@@ -625,6 +934,7 @@ impl App {
             x += g.size().x + 12.0;
             p.galley(pos2(rr.left() + 6.0, y - gh / 2.0), g, k.text);
             if i != last {
+                self.zones.push((rr.intersect(area), d.clone()));
                 look::stroke(&p, pos2(x + 6.0, y), &[(-1.5, -3.5), (2.0, 0.0), (-1.5, 3.5)], 1.0, k.soft);
                 if resp.clicked() {
                     go = Some(d.clone());
@@ -716,14 +1026,15 @@ impl App {
             self.enter = 1.0;
         }
 
-        let resp = ui.interact(r, ui.scope_id().with("rows"), Sense::click());
+        let resp = ui.interact(r, ui.scope_id().with("rows"), Sense::click_and_drag());
         let under = |p: Pos2| r.contains(p).then(|| ((p.y - r.top() + self.scroll.x - 6.0) / ROW).floor()).filter(|i| *i >= 0.0 && (*i as usize) < self.view.len()).map(|i| i as usize);
         let hover = resp.hover_pos().filter(|_| !self.peek).and_then(under);
         let clicked = resp.interact_pointer_pos().and_then(under);
         let p = ui.painter().with_clip_rect(r);
         let top = r.top() + 6.0 - self.scroll.x;
         let line = |y: f32| Rect::from_min_size(pos2(r.left() + 10.0, y), vec2(r.width() - 24.0, ROW));
-        if let Some(i) = hover {
+        let mods = ui.input(|i| i.modifiers);
+        if let Some(i) = hover.filter(|_| self.drag.is_none() && self.band.is_none()) {
             p.rect_filled(line(top + i as f32 * ROW).shrink2(vec2(0.0, 1.0)), 9.0, k.hover);
         }
         if self.pick.is_some() {
@@ -736,20 +1047,43 @@ impl App {
         let now = SystemTime::now();
         let first = ((self.scroll.x - 6.0) / ROW).floor().max(0.0) as usize;
         let count = (r.height() / ROW) as usize + 2;
+        // まとめて選んでいる行。となり同士はつなげて見せる
+        if self.marks.len() > 1 || self.pick.is_none() {
+            let on = |i: usize| i < self.view.len() && self.marks.contains(&self.items[self.view[i] as usize].path);
+            let mut i = first;
+            while i < self.view.len().min(first + count) {
+                if !on(i) {
+                    i += 1;
+                    continue;
+                }
+                let from = i;
+                while i < self.view.len().min(first + count) && on(i) {
+                    i += 1;
+                }
+                let a = line(top + from as f32 * ROW);
+                p.rect_filled(Rect::from_min_max(a.min + vec2(0.0, 1.0), pos2(a.right(), top + i as f32 * ROW - 1.0)), 9.0, k.pick.gamma_multiply(0.72));
+            }
+        }
+        let mut done = None;
         for (n, i) in (first..self.view.len().min(first + count)).enumerate() {
             let e = &self.items[self.view[i] as usize];
             // 上の行から順に、少しずつ遅れて入ってくる
             let t = ((self.enter * 1.5 - n.min(16) as f32 * 0.03).clamp(0.0, 1.0) - 1.0).powi(3) + 1.0;
             let dx = (1.0 - t) * 26.0 * self.way;
-            let a = t * if e.hidden { 0.55 } else { 1.0 };
+            let a = t * if e.hidden || self.cut.contains(&e.path) { 0.5 } else { 1.0 };
             let y = top + i as f32 * ROW + ROW / 2.0;
             let mut q = p.clone();
             q.multiply_opacity(a);
             let ic = pos2(r.left() + 34.0 + dx, y);
             if e.dir {
                 look::folder(&q, ic, 20.0, k);
+                self.zones.push((line(y - ROW / 2.0).intersect(r), e.path.clone()));
             } else {
                 look::sheet(&q, ic, 20.0, &files::ext(&e.name), k);
+            }
+            if let Some(ed) = self.edit.as_mut().filter(|x| x.path == e.path) {
+                done = Self::name_field(ui, ed, Rect::from_min_max(pos2(r.left() + 46.0, y - 14.0), pos2(date - 14.0, y + 14.0)), k);
+                continue;
             }
             let name = Rect::from_min_max(pos2(r.left(), r.top()), pos2(date - 14.0, r.bottom()));
             let mut job = egui::text::LayoutJob::simple_singleline(e.name.clone(), plain(14.5), k.text);
@@ -778,38 +1112,95 @@ impl App {
             p.text(r.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, b, plain(13.0), k.soft);
         }
 
+        match done {
+            Some(true) => self.renamed(),
+            Some(false) => self.edit = None,
+            None => {}
+        }
         if resp.clicked() || resp.secondary_clicked() {
             match clicked {
+                // 選んだものの上での右クリックは、選び直さない
+                Some(i) if resp.secondary_clicked() && self.path_at(i).is_some_and(|p| self.marks.contains(&p)) => {}
+                Some(i) if resp.clicked() && mods.shift => self.extend(i, false),
+                Some(i) if resp.clicked() && mods.command => {
+                    let mut was = std::mem::take(&mut self.marks);
+                    self.choose(i, false);
+                    if let Some(p) = self.path_at(i) {
+                        if !was.remove(&p) {
+                            was.insert(p);
+                        }
+                    }
+                    if was.is_empty() {
+                        self.pick = None;
+                        self.glow.to = 0.0;
+                    }
+                    self.marks = was;
+                }
                 Some(i) => self.choose(i, false),
                 None => {
                     self.pick = None;
+                    self.marks.clear();
                     self.glow.to = 0.0;
                 }
             }
             ui.memory_mut(|m| m.surrender_focus(egui::Id::unique("query")));
         }
+        busy |= self.dragging(ui, &resp, r, date, most, k);
         if resp.double_clicked() && clicked.is_some() {
             self.open();
         }
         let mut act = 0;
-        if self.pick.is_some() {
-            resp.context_menu(|ui| {
-                ui.set_min_width(210.0);
-                ui.spacing_mut().interact_size.y = 30.0;
-                for (n, s) in [(1, "開く"), (2, "中をのぞく（スペース）"), (3, "エクスプローラーで表示"), (4, "場所（パス）をコピー")] {
-                    if ui.button(s).clicked() {
-                        act = n;
-                        ui.close();
-                    }
+        let many = self.marks.len();
+        let can = self.error.is_none();
+        resp.context_menu(|ui| {
+            ui.set_min_width(230.0);
+            ui.spacing_mut().interact_size.y = 28.0;
+            let mut row = |ui: &mut egui::Ui, n: i32, s: &str, key: &str, on: bool| {
+                if ui.add_enabled(on, egui::Button::new(s).shortcut_text(key)).clicked() {
+                    act = n;
+                    ui.close();
                 }
-            });
-        }
-        let path = self.picked().map(|e| e.path.clone());
+            };
+            if many > 0 {
+                row(ui, 1, "開く", "Enter", true);
+                row(ui, 2, "中をのぞく", "スペース", many == 1);
+                ui.separator();
+                row(ui, 5, "切り取り", "Ctrl+X", true);
+                row(ui, 6, "コピー", "Ctrl+C", true);
+            }
+            row(ui, 7, "貼り付け", "Ctrl+V", can);
+            ui.separator();
+            if many > 0 {
+                row(ui, 8, "名前を変える", "F2", many == 1);
+                row(ui, 9, if many > 1 { "まとめてごみ箱へ" } else { "ごみ箱へ" }, "Delete", true);
+                ui.separator();
+            }
+            row(ui, 10, "新しいフォルダー", "Ctrl+Shift+N", can);
+            row(ui, 11, "元に戻す", "Ctrl+Z", !self.undo.is_empty());
+            ui.separator();
+            if many > 0 {
+                row(ui, 3, "エクスプローラーで表示", "", true);
+                row(ui, 4, "場所（パス）をコピー", "", true);
+                row(ui, 12, "プロパティ", "", many == 1);
+            } else {
+                row(ui, 13, "読み直す", "F5", true);
+            }
+        });
+        let path = self.targets().first().cloned();
         match (act, path) {
             (1, _) => self.open(),
             (2, _) => self.toggle_peek(),
             (3, Some(p)) => sys::reveal(&p),
-            (4, Some(p)) => ui.ctx().copy_text(p.display().to_string()),
+            (4, _) => ui.ctx().copy_text(self.targets().iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n")),
+            (5, _) => self.copy(true),
+            (6, _) => self.copy(false),
+            (7, _) => self.paste(),
+            (8, _) => self.rename(),
+            (9, _) => self.trash(),
+            (10, _) => self.make(),
+            (11, _) => self.undo(),
+            (12, Some(p)) => shell::properties(&p, self.window),
+            (13, _) => self.refresh(),
             _ => {}
         }
 
@@ -830,6 +1221,221 @@ impl App {
         busy
     }
 
+    /// 名前を打つ欄。終わったら Some(決めたか)
+    fn name_field(ui: &mut egui::Ui, e: &mut Edit, r: Rect, k: &Colors) -> Option<bool> {
+        let id = egui::Id::unique("rename");
+        ui.painter().rect_filled(r, 7.0, k.raise);
+        ui.painter().rect_stroke(r, 7.0, Stroke::new(1.6, k.main), egui::StrokeKind::Inside);
+        let edit = egui::TextEdit::singleline(&mut e.text).id(id).font(plain(14.5)).frame(egui::Frame::NONE).align(Align2::LEFT_CENTER).desired_width(r.width() - 14.0);
+        let resp = ui.put(r.shrink2(vec2(6.0, 1.0)), edit);
+        if std::mem::take(&mut e.fresh) {
+            resp.request_focus();
+            // 拡張子の手前までを選んでおく
+            let n = e.text.chars().count();
+            let stem = if e.path.is_dir() { n } else { Path::new(&e.text).file_stem().map_or(n, |s| s.to_string_lossy().chars().count()) };
+            if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id).or_else(|| Some(Default::default())) {
+                st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(stem))));
+                st.store(ui.ctx(), id);
+            }
+            return None;
+        }
+        resp.lost_focus().then(|| !ui.input(|i| i.key_pressed(Key::Escape)))
+    }
+
+    /// 行をつかんで動かす、囲んで選ぶ
+    fn dragging(&mut self, ui: &mut egui::Ui, resp: &egui::Response, r: Rect, date: f32, most: f32, k: &Colors) -> bool {
+        let ctx = ui.ctx().clone();
+        // 中身の中での場所。送っても、始めた場所がずれない
+        let inside = |p: Pos2, scroll: f32| pos2(p.x, p.y - r.top() + scroll - 6.0);
+        if resp.drag_started_by(egui::PointerButton::Primary) && !self.peek && self.edit.is_none() {
+            if let Some(from) = ctx.input(|i| i.pointer.press_origin()) {
+                let c = inside(from, self.scroll.x);
+                let i = (c.y / ROW).floor();
+                let hit = (i >= 0.0 && (i as usize) < self.view.len()).then_some(i as usize);
+                let marked = hit.and_then(|i| self.path_at(i)).is_some_and(|p| self.marks.contains(&p));
+                match hit {
+                    Some(i) if marked || from.x < date - 14.0 => {
+                        if !marked {
+                            self.choose(i, false);
+                        }
+                        self.drag = Some(Drag { items: self.targets() });
+                    }
+                    _ => {
+                        let keep = if ctx.input(|i| i.modifiers.command) { self.marks.clone() } else { HashSet::new() };
+                        self.pick = None;
+                        self.glow.to = 0.0;
+                        self.band = Some((c, keep));
+                    }
+                }
+            }
+        }
+        let Some(at) = ctx.input(|i| i.pointer.latest_pos()) else { return false };
+        let mut busy = false;
+        if let Some((from, keep)) = self.band.clone() {
+            // 端まで行ったら送る
+            let push = (at.y - r.bottom()).max(0.0) - (r.top() - at.y).max(0.0);
+            if push != 0.0 {
+                self.scroll.to = (self.scroll.to + push.clamp(-40.0, 40.0) * 0.4).clamp(0.0, most);
+                self.scroll.jump(self.scroll.to);
+                busy = true;
+            }
+            let to = inside(at, self.scroll.x);
+            let (a, b) = ((from.y.min(to.y) / ROW).floor().max(0.0) as usize, (from.y.max(to.y) / ROW).ceil().max(0.0) as usize);
+            self.marks = keep;
+            for i in a..b.min(self.view.len()) {
+                self.marks.extend(self.path_at(i));
+            }
+            let out = |p: Pos2| pos2(p.x, p.y + r.top() - self.scroll.x + 6.0);
+            let q = Rect::from_two_pos(out(from), out(to));
+            ui.painter().with_clip_rect(r).rect(q, 5.0, k.main.gamma_multiply(0.14), Stroke::new(1.0, k.main), egui::StrokeKind::Inside);
+            if !ctx.input(|i| i.pointer.primary_down()) {
+                self.band = None;
+                self.pick = (0..self.view.len()).find(|i| self.path_at(*i).is_some_and(|p| self.marks.contains(&p)));
+                if let Some(i) = self.pick {
+                    self.anchor = i;
+                    self.pill.jump(i as f32 * ROW);
+                    self.glow.to = 1.0;
+                }
+            }
+        }
+        busy
+    }
+
+    /// 落とせる場所。つかんでいるもの自身や、今あるフォルダーには落とせない
+    fn landing(&self, at: Pos2, items: &[PathBuf]) -> Option<(Rect, PathBuf)> {
+        self.zones.iter().rev().find(|(r, _)| r.contains(at)).filter(|(_, d)| !items.iter().any(|p| d.starts_with(p) || p.parent() == Some(d))).cloned()
+    }
+    /// つかんでいる間の絵と、離したとき。ほかのアプリから来たものも受ける
+    fn drops(&mut self, ui: &mut egui::Ui, full: Rect, k: &Colors) -> bool {
+        let ctx = ui.ctx().clone();
+        let front = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("carry")));
+        let glow = |z: Rect| {
+            front.rect(z, 9.0, k.main.gamma_multiply(0.16), Stroke::new(2.0, k.main), egui::StrokeKind::Inside);
+        };
+        let name = |d: &Path| d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let mut busy = false;
+        if self.drag.is_some() {
+            let (at, down, mods) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.modifiers));
+            let items = self.drag.as_ref().map(|d| d.items.clone()).unwrap_or_default();
+            if let Some(at) = at {
+                let land = self.landing(at, &items);
+                if !down {
+                    self.drag = None;
+                    if let Some((_, to)) = land {
+                        let mv = self.moves(&items, &to, mods);
+                        self.start(if mv { Job::Move { items, to } } else { Job::Copy { items, to } });
+                    }
+                } else if !full.contains(at) {
+                    // 窓の外へ出たら、ほかのアプリに渡せる形に切り替える
+                    self.drag = None;
+                    shell::drag(items, self.window);
+                } else {
+                    let what = if items.len() == 1 { name(&items[0]) } else { format!("{}個", items.len()) };
+                    let text = match &land {
+                        Some((z, d)) => {
+                            glow(*z);
+                            format!("{what} を「{}」へ{}", name(d), if self.moves(&items, d, mods) { "動かす" } else { "写す" })
+                        }
+                        None => what,
+                    };
+                    let g = front.layout_no_wrap(text, bold(13.5), k.text);
+                    let b = Rect::from_min_size(at + vec2(16.0, 14.0), g.size() + vec2(24.0, 14.0));
+                    let b = b.translate(vec2((full.right() - 8.0 - b.right()).min(0.0), (full.bottom() - 8.0 - b.bottom()).min(0.0)));
+                    front.add(egui::Shadow { offset: [0, 4], blur: 14, spread: 0, color: Color32::from_black_alpha(90) }.as_shape(b, 10.0));
+                    front.rect(b, 10.0, k.raise, Stroke::new(1.0, if land.is_some() { k.main } else { k.line }), egui::StrokeKind::Inside);
+                    front.galley(b.min + vec2(12.0, 7.0), g, k.text);
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    busy = true;
+                }
+            } else if !down {
+                self.drag = None;
+            }
+        }
+        // ほかのアプリから
+        let (over, dropped) = ctx.input(|i| (!i.raw.hovered_files.is_empty(), i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| p.is_absolute()).collect::<Vec<_>>()));
+        if over || !dropped.is_empty() {
+            let at = shell::cursor(self.window).map(|p| pos2(p.0, p.1) / ctx.pixels_per_point());
+            let land = at.and_then(|a| self.zones.iter().rev().find(|(r, _)| r.contains(a)).cloned()).unwrap_or((self.rows, self.dir.clone()));
+            if dropped.is_empty() {
+                glow(land.0);
+                busy = true;
+            } else if self.error.is_none() && !dropped.iter().all(|p| p.parent() == Some(&land.1) || land.1.starts_with(p)) {
+                self.asking = Some((dropped, land.1));
+            }
+        }
+        if let Some((items, to)) = self.asking.clone() {
+            let mut act = 0;
+            let m = egui::Modal::new(egui::Id::unique("asking")).show(&ctx, |ui| {
+                ui.set_width(380.0);
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new(if items.len() == 1 { format!("「{}」を", name(&items[0])) } else { format!("{}個を", items.len()) }).font(bold(15.0)));
+                ui.label(egui::RichText::new(format!("「{}」にどうしますか？", name(&to))).color(k.soft));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    for (n, s) in [(1, "写す"), (2, "動かす"), (3, "やめる")] {
+                        if ui.add(egui::Button::new(s).min_size(vec2(92.0, 32.0))).clicked() {
+                            act = n;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+            });
+            if m.should_close() {
+                act = 3;
+            }
+            if act > 0 {
+                self.asking = None;
+            }
+            match act {
+                1 => self.start(Job::Copy { items, to }),
+                2 => self.start(Job::Move { items, to }),
+                _ => {}
+            }
+        }
+        busy
+    }
+
+    /// 下に出る短い知らせ
+    fn toast(&mut self, ui: &mut egui::Ui, r: Rect, k: &Colors) {
+        let Some(t) = &self.toast else { return };
+        let (age, long) = (t.at.elapsed().as_secs_f32(), if t.bad || t.undo { 7.0 } else { 3.5 });
+        if age > long {
+            self.toast = None;
+            return;
+        }
+        let a = if self.lively { (age / 0.16).min(1.0).min((long - age) / 0.25) } else { 1.0 }.clamp(0.0, 1.0);
+        let e = 1.0 - (1.0 - a).powi(3);
+        let p = ui.painter().clone();
+        let mut job = egui::text::LayoutJob::simple_singleline(t.text.clone(), plain(13.5), k.text);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((r.width() - 200.0).max(160.0));
+        let g = p.layout_job(job);
+        let undo = t.undo && !self.undo.is_empty();
+        let w = g.size().x + 36.0 + if undo { 92.0 } else { 0.0 };
+        let b = Rect::from_center_size(pos2(r.center().x, r.bottom() - FOOT - 30.0 + (1.0 - e) * 14.0), vec2(w, 40.0));
+        let hit = ui.interact(b, ui.scope_id().with("toast"), Sense::click());
+        let mut p = p;
+        p.multiply_opacity(e);
+        p.add(egui::Shadow { offset: [0, 5], blur: 18, spread: 0, color: Color32::from_black_alpha(80) }.as_shape(b, 12.0));
+        p.rect(b, 12.0, k.raise, Stroke::new(1.0, if t.bad { k.folder } else { k.line }), egui::StrokeKind::Inside);
+        p.galley(pos2(b.left() + 18.0, b.center().y - g.size().y / 2.0), g, k.text);
+        let mut back = false;
+        if undo {
+            let z = Rect::from_min_max(pos2(b.right() - 92.0, b.top() + 5.0), b.max - vec2(5.0, 5.0));
+            let resp = ui.interact(z, ui.scope_id().with("toast undo"), Sense::click());
+            p.rect_filled(z, 8.0, if resp.hovered() { k.pick } else { k.hover });
+            p.text(z.center(), Align2::CENTER_CENTER, "元に戻す", bold(12.5), k.main);
+            back = resp.clicked();
+        }
+        let wait = if a < 1.0 { 0.0 } else { long - 0.25 - age };
+        ui.ctx().request_repaint_after(Duration::from_secs_f32(wait.max(0.0)));
+        if back {
+            self.toast = None;
+            self.undo();
+        } else if hit.clicked() {
+            self.toast = None;
+        }
+    }
+
     fn foot(&mut self, ui: &mut egui::Ui, r: Rect, k: &Colors) {
         let n = files::commas(self.view.len());
         let left = match self.deep_now {
@@ -839,10 +1445,21 @@ impl App {
             None if !self.query.trim().is_empty() => format!("{n} 件"),
             None => format!("{n} 項目を{}で表示", if self.took.as_millis() < 1 { "1ミリ秒未満".into() } else { format!("{}ミリ秒", self.took.as_millis()) }),
         };
+        let left = if self.marks.len() > 1 {
+            let (mut size, mut dirs) = (0, 0);
+            for e in self.view.iter().map(|i| &self.items[*i as usize]).filter(|e| self.marks.contains(&e.path)) {
+                size += e.size;
+                dirs += e.dir as usize;
+            }
+            format!("{} 個を選択中　{}{}", files::commas(self.marks.len()), files::size(size), if dirs > 0 { "（フォルダーの中身は含みません）" } else { "" })
+        } else {
+            left
+        };
+        let left = if self.working > 0 { format!("作業中…　{left}") } else { left };
         let y = r.center().y - 1.0;
         ui.painter().text(pos2(r.left() + 20.0, y), Align2::LEFT_CENTER, left, plain(12.5), k.soft);
-        if r.width() > 560.0 {
-            ui.painter().text(pos2(r.right() - 20.0, y), Align2::RIGHT_CENTER, "スペース：のぞく　Enter：開く　文字を打つ：探す", plain(12.5), k.soft);
+        if r.width() > 760.0 {
+            ui.painter().text(pos2(r.right() - 20.0, y), Align2::RIGHT_CENTER, "スペース：のぞく　F2：名前　Delete：ごみ箱　Ctrl+Z：元に戻す", plain(12.5), k.soft);
         }
         if self.asked.is_some_and(|(_, t)| t.elapsed() > Duration::from_millis(150)) {
             let x = (ui.input(|i| i.time) as f32 * 0.9).fract();
@@ -942,9 +1559,14 @@ impl eframe::App for App {
         self.receive(&ctx);
         let typing = ctx.egui_wants_keyboard_input();
         let menu = egui::Popup::is_any_open(&ctx);
-        if !menu {
+        if !menu && self.edit.is_none() {
             self.keys(&ctx, typing);
         }
+        // 名前を打っているときや、つかんでいるときは、読み直しを待つ
+        if self.stale && self.edit.is_none() && self.drag.is_none() && self.band.is_none() && self.asked.is_none() && !menu {
+            self.catch_up();
+        }
+        self.zones.clear();
         let full = ui.max_rect();
         let main = Rect::from_min_max(pos2(full.left() + SIDE, full.top()), full.max);
         ui.painter().rect_filled(main, 0.0, k.back);
@@ -955,6 +1577,8 @@ impl eframe::App for App {
         self.head(ui, head, &k);
         let mut busy = self.list(ui, Rect::from_min_max(head.left_bottom(), foot.right_top()), &k, dt);
         self.foot(ui, foot, &k);
+        self.toast(ui, main, &k);
+        busy |= self.drops(ui, full, &k);
         busy |= self.peek(ui, full, &k, dt);
         if busy {
             ctx.request_repaint();
@@ -970,7 +1594,10 @@ impl eframe::App for App {
 }
 
 fn main() {
-    std::panic::set_hook(Box::new(|i| sys::alert(&format!("問題が起きたので終了します。ファイルには何もしていません。\n\n{i}"))));
+    if std::env::args().any(|a| a == "--updated") {
+        std::thread::spawn(shell::shortcut);
+    }
+    std::panic::set_hook(Box::new(|i| sys::alert(&format!("問題が起きたので終了します。進んでいた作業があれば、途中で止まっているかもしれません。\n\n{i}"))));
     let icon = image::load_from_memory(include_bytes!("../res/icon.png")).ok().map(|i| {
         let i = i.into_rgba8();
         egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() }
@@ -982,5 +1609,9 @@ fn main() {
     let o = eframe::NativeOptions { viewport: v, centered: true, ..Default::default() };
     if let Err(e) = eframe::run_native("suisui", o, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
         sys::alert(&format!("画面を用意できませんでした。グラフィックドライバーが古いのかもしれません。\n\n{e}"));
+    }
+    // 窓を閉じても、コピーなどが途中なら最後まで終わらせる（進み具合の窓はWindowsが出している）
+    while ops::busy() {
+        std::thread::sleep(Duration::from_millis(100));
     }
 }

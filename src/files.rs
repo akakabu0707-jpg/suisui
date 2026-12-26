@@ -1,5 +1,5 @@
 //! フォルダーの読み込み、検索、並べ替え、プレビュー。すべて画面とは別のスレッドで動く。
-//! ここにはファイルを書き換える・動かす・消す処理は1つもない。
+//! ここにはファイルを書き換える・動かす・消す処理は1つもない（それは ops.rs だけ）。
 use crate::sys;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -43,6 +43,10 @@ pub enum Msg {
     Found { gen: u64, items: Vec<Entry>, done: bool, full: bool },
     Preview { gen: u64, what: Preview },
     Drives(Vec<sys::Drive>),
+    /// 見ているフォルダーに、増えたり減ったりしたものがある
+    Changed(PathBuf),
+    /// 頼んだファイル操作が終わった。`undo` は元に戻す操作だったか
+    Did { undo: bool, report: crate::ops::Report },
 }
 
 /// 途中で新しい依頼が来たら、古い仕事は自分でやめる。
@@ -170,6 +174,27 @@ pub fn list(dir: PathBuf, by: Sort, down: bool, gen: Gen, g: u64, tx: Sender<Msg
         if gen.is(g) {
             let _ = tx.send(Msg::Listed { gen: g, dir, result, took: t.elapsed() });
             wake();
+        }
+    });
+}
+
+/// 見ているフォルダーの更新時刻を、ときどき確かめる。フォルダーをつかみっぱなしにしないので、
+/// ほかのアプリの邪魔をしない。
+pub fn watch(at: Arc<std::sync::Mutex<PathBuf>>, tx: Sender<Msg>, wake: Wake) {
+    std::thread::spawn(move || {
+        let mut was: Option<(PathBuf, Option<SystemTime>)> = None;
+        loop {
+            std::thread::sleep(Duration::from_millis(700));
+            let d = at.lock().map(|d| d.clone()).unwrap_or_default();
+            let t = std::fs::metadata(&d).and_then(|m| m.modified()).ok();
+            let now = Some((d.clone(), t));
+            if was.as_ref().is_some_and(|w| w.0 == d) && was != now {
+                if tx.send(Msg::Changed(d)).is_err() {
+                    return;
+                }
+                wake();
+            }
+            was = now;
         }
     });
 }
