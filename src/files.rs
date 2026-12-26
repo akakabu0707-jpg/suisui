@@ -45,6 +45,8 @@ pub enum Msg {
     Drives(Vec<sys::Drive>),
     /// 見ているフォルダーに、増えたり減ったりしたものがある
     Changed(PathBuf),
+    /// ファイルの見本ができた
+    Thumb { path: PathBuf, time: Option<SystemTime>, px: u32, pic: Option<crate::thumbs::Pic> },
     /// 頼んだファイル操作が終わった。`undo` は元に戻す操作だったか
     Did { undo: bool, report: crate::ops::Report },
 }

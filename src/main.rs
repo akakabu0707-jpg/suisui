@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! すいすい：軽くて滑らかなファイラー。
 mod claim;
+mod conf;
 mod files;
 mod look;
 mod ops;
 mod shell;
 mod sys;
+mod thumbs;
 
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontFamily, FontId, Key, Pos2, Rect, Sense, Stroke, Vec2};
 use files::{Entry, Gen, Msg, Preview, Sort, Wake};
@@ -22,6 +24,7 @@ const SIDE: f32 = 208.0;
 const TOP: f32 = 56.0;
 const HEAD: f32 = 28.0;
 const FOOT: f32 = 28.0;
+const TABS: f32 = 40.0;
 
 struct Spot {
     dir: PathBuf,
@@ -47,6 +50,13 @@ struct Edit {
     path: PathBuf,
     text: String,
     fresh: bool,
+}
+/// 開いているタブ。今見ているタブの中身は App のほうにある
+struct Tab {
+    dir: PathBuf,
+    back: Vec<Spot>,
+    ahead: Vec<Spot>,
+    spot: Option<Spot>,
 }
 /// 窓の中でのドラッグ
 struct Drag {
@@ -80,6 +90,17 @@ struct App {
     watched: Arc<std::sync::Mutex<PathBuf>>,
     window: isize,
     settings: bool,
+    conf: conf::Conf,
+    thumbs: thumbs::Thumbs,
+    tabs: Vec<Tab>,
+    tab: usize,
+    /// 絵で並べているか。そのときの列の数と、1つ分の広さ
+    grid: bool,
+    cols: usize,
+    cell: Vec2,
+    pill_x: Spring,
+    /// 絵の大きさを変えた時刻。落ち着いてから書き残す
+    resized: Option<Instant>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     wake: Wake,
@@ -244,6 +265,15 @@ impl App {
             watched,
             window,
             settings: false,
+            conf: conf::Conf::load(),
+            thumbs: thumbs::Thumbs::new(),
+            tabs: vec![Tab { dir: start.clone(), back: vec![], ahead: vec![], spot: None }],
+            tab: 0,
+            grid: false,
+            cols: 1,
+            cell: vec2(1.0, ROW),
+            pill_x: Spring::default(),
+            resized: None,
             tx,
             rx,
             wake,
@@ -285,6 +315,10 @@ impl App {
             rows: Rect::ZERO,
             title: String::new(),
         };
+        if let Some(d) = a.conf.dark {
+            cc.egui_ctx.set_theme(if d { egui::Theme::Dark } else { egui::Theme::Light });
+        }
+        a.grid = a.conf.grid(&start);
         a.next = pick.into_iter().collect();
         a.ask(start);
         a
@@ -408,6 +442,12 @@ impl App {
         }
     }
     fn rename(&mut self) {
+        if let Some(i) = self.pick {
+            // 欄が全部見えるところまで送る
+            let marks = std::mem::take(&mut self.marks);
+            self.choose(i, true);
+            self.marks = marks;
+        }
         if let Some(e) = self.picked() {
             self.edit = Some(Edit { path: e.path.clone(), text: e.name.clone(), fresh: true });
         }
@@ -521,7 +561,101 @@ impl App {
         }
         self.glow.to = if self.pick.is_some() { 1.0 } else { 0.0 };
         if let Some(i) = self.pick {
-            self.pill.jump(i as f32 * ROW);
+            let at = self.cell_at(i);
+            self.pill_x.jump(at.x);
+            self.pill.jump(at.y);
+        }
+    }
+    /// i 番目の左上。中身の中での場所
+    fn cell_at(&self, i: usize) -> Vec2 {
+        vec2((i % self.cols) as f32 * self.cell.x, (i / self.cols) as f32 * self.cell.y)
+    }
+    /// 中身の中での場所にあるもの
+    fn hit(&self, c: Pos2) -> Option<usize> {
+        let (x, y) = ((c.x / self.cell.x).floor(), (c.y / self.cell.y).floor());
+        if x < 0.0 || y < 0.0 || x as usize >= self.cols {
+            return None;
+        }
+        // 絵で並べているときは、すき間は何もないところとして扱う
+        let gap = self.grid && !Rect::from_min_size(pos2(x * self.cell.x, y * self.cell.y), self.cell).shrink(4.0).contains(c);
+        Some(y as usize * self.cols + x as usize).filter(|i| *i < self.view.len() && !gap)
+    }
+    /// 並べ方が変わったら、見ていたところが見えるように合わせ直す
+    fn fit(&mut self, r: Rect) {
+        let w = r.width() - 24.0;
+        let (cols, cell) = if self.grid {
+            let n = (w / (self.conf.tile + 20.0)).floor().max(1.0);
+            (n as usize, vec2((w / n).floor(), (self.conf.tile * 0.78).round() + 58.0))
+        } else {
+            (1, vec2(w, ROW))
+        };
+        if (cols, cell.y) != (self.cols, self.cell.y) {
+            let first = ((self.scroll.to / self.cell.y).floor() as usize) * self.cols;
+            let look = self.pick.filter(|i| (0.0..r.height()).contains(&(self.cell_at(*i).y - self.scroll.to))).unwrap_or(first);
+            let off = self.cell_at(look).y - self.scroll.to;
+            (self.cols, self.cell) = (cols, cell);
+            self.scroll.jump((self.cell_at(look).y - off).max(0.0));
+            if let Some(i) = self.pick {
+                let at = self.cell_at(i);
+                self.pill_x.jump(at.x);
+                self.pill.jump(at.y);
+            }
+        }
+        self.cell = cell;
+    }
+    fn set_grid(&mut self, on: bool) {
+        self.grid = on;
+        self.conf.grid.insert(self.dir.clone(), on);
+        self.conf.save();
+        self.enter = 0.0;
+        self.way = 0.0;
+    }
+
+    // ---- タブ ----
+    fn keep_tab(&mut self) {
+        let spot = Some(self.here());
+        let (back, ahead) = (std::mem::take(&mut self.back), std::mem::take(&mut self.ahead));
+        self.tabs[self.tab] = Tab { dir: self.dir.clone(), back, ahead, spot };
+    }
+    fn show_tab(&mut self, i: usize) {
+        self.tab = i.min(self.tabs.len() - 1);
+        let t = &mut self.tabs[self.tab];
+        (self.back, self.ahead, self.restore) = (std::mem::take(&mut t.back), std::mem::take(&mut t.ahead), t.spot.take());
+        let dir = t.dir.clone();
+        self.way = 0.0;
+        self.quiet = false;
+        self.edit = None;
+        self.peek = false;
+        self.peek_t.to = 0.0;
+        self.query.clear();
+        self.leave_deep();
+        self.ask(dir);
+    }
+    fn switch(&mut self, i: usize) {
+        if i != self.tab && i < self.tabs.len() {
+            self.keep_tab();
+            self.show_tab(i);
+        }
+    }
+    /// 今のタブの右どなりに開く。`stay` なら、見ているタブはそのまま
+    fn new_tab(&mut self, dir: PathBuf, stay: bool) {
+        if self.tabs.len() >= 30 {
+            return self.say("タブは30個までです", true);
+        }
+        self.tabs.insert(self.tab + 1, Tab { dir, back: vec![], ahead: vec![], spot: None });
+        if !stay {
+            self.switch(self.tab + 1);
+        }
+    }
+    fn close_tab(&mut self, i: usize, ctx: &egui::Context) {
+        if self.tabs.len() == 1 {
+            return ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        self.tabs.remove(i);
+        if i == self.tab {
+            self.show_tab(i);
+        } else if i < self.tab {
+            self.tab -= 1;
         }
     }
     fn resort(&mut self) {
@@ -536,8 +670,10 @@ impl App {
             return;
         }
         let i = i.min(self.view.len() - 1);
-        let y = i as f32 * ROW;
+        let Vec2 { x, y } = self.cell_at(i);
+        let high = self.cell.y;
         if self.pick.is_none() {
+            self.pill_x.jump(x);
             self.pill.jump(y);
         }
         // 遠くへ飛ぶときは、近くから滑り込ませる
@@ -545,17 +681,18 @@ impl App {
             self.pill.x = y - 300.0 * (y - self.pill.x).signum();
         }
         self.pill.to = y;
+        self.pill_x.to = x;
         self.glow.to = 1.0;
         let new = self.pick != Some(i);
         self.pick = Some(i);
         self.anchor = i;
         self.marks = self.path_at(i).into_iter().collect();
         if reveal {
-            let h = self.rows.height().max(ROW * 3.0);
+            let h = self.rows.height().max(high + ROW);
             if y < self.scroll.to + ROW * 0.5 {
                 self.scroll.to = (y - ROW * 0.5).max(0.0);
-            } else if y + ROW * 1.5 > self.scroll.to + h {
-                self.scroll.to = y + ROW * 1.5 - h;
+            } else if y + high + ROW * 0.5 > self.scroll.to + h {
+                self.scroll.to = y + high + ROW * 0.5 - h;
             }
         }
         if new && self.peek {
@@ -577,8 +714,8 @@ impl App {
         } else if let Some(i) = self.pick {
             self.peek = true;
             self.peek_t.to = 1.0;
-            let y = self.rows.top() + i as f32 * ROW - self.scroll.x;
-            self.peek_from = Rect::from_min_size(pos2(self.rows.left() + 8.0, y), vec2(self.rows.width() - 16.0, ROW));
+            let at = self.cell_at(i);
+            self.peek_from = Rect::from_min_size(self.rows.min + vec2(10.0, 6.0 - self.scroll.x) + at, self.cell);
             self.load_peek();
         }
     }
@@ -608,6 +745,7 @@ impl App {
                 Msg::Drives(d) => self.drives = d,
                 Msg::Changed(d) => self.stale |= d == self.dir,
                 Msg::Did { undo, report } => self.did(undo, report),
+                Msg::Thumb { path, time, px, pic } => self.thumbs.put(ctx, path, time, px, pic),
                 Msg::Listed { gen, dir, result, took } if self.list_gen.is(gen) => {
                     self.asked = None;
                     self.took = took;
@@ -616,6 +754,8 @@ impl App {
                     if moved {
                         self.edit = None;
                         self.marks.clear();
+                        self.grid = self.conf.grid(&dir);
+                        self.fit(self.rows);
                         if let Ok(mut w) = self.watched.lock() {
                             *w = dir.clone();
                         }
@@ -695,7 +835,7 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &egui::Context, typing: bool) {
-        let page = ((self.rows.height() / ROW) as usize).max(2) - 1;
+        let page = (((self.rows.height() / self.cell.y) as usize).max(2) - 1) * self.cols;
         let mut acts: Vec<(Key, egui::Modifiers)> = vec![];
         let mut typed = String::new();
         let (mut copy, mut cut, mut shift_del, mut paste) = (false, false, false, false);
@@ -735,8 +875,9 @@ impl App {
                 Key::ArrowUp if m.alt => self.up(),
                 Key::ArrowDown | Key::ArrowUp | Key::PageDown | Key::PageUp | Key::Home | Key::End if !typing || !matches!(k, Key::Home | Key::End) => {
                     let to = match k {
-                        Key::ArrowDown => at.map_or(0, |i| i + 1),
-                        Key::ArrowUp => at.map_or(0, |i| i.saturating_sub(1)),
+                        // 最後の段の下に何もなければ、動かない
+                        Key::ArrowDown => at.map_or(0, |i| if i + self.cols < self.view.len() || i / self.cols + 1 < self.view.len().div_ceil(self.cols) { i + self.cols } else { i }),
+                        Key::ArrowUp => at.map_or(0, |i| if i >= self.cols { i - self.cols } else { i }),
                         Key::PageDown => at.unwrap_or(0) + page,
                         Key::PageUp => at.unwrap_or(0).saturating_sub(page),
                         Key::Home => 0,
@@ -744,6 +885,18 @@ impl App {
                     };
                     if m.shift && free { self.extend(to, true) } else { self.choose(to, true) }
                 }
+                Key::ArrowLeft | Key::ArrowRight if self.grid && !typing && !m.command => {
+                    let to = at.map_or(0, |i| if k == Key::ArrowRight { i + 1 } else { i.saturating_sub(1) });
+                    if m.shift && free { self.extend(to, true) } else { self.choose(to, true) }
+                }
+                Key::T if m.command && !self.peek => self.new_tab(self.dir.clone(), false),
+                Key::W if m.command => self.close_tab(self.tab, ctx),
+                Key::Tab if m.ctrl => {
+                    let n = self.tabs.len();
+                    self.switch((self.tab + if m.shift { n - 1 } else { 1 }) % n);
+                }
+                Key::Num1 if m.command && free => self.set_grid(false),
+                Key::Num2 if m.command && free => self.set_grid(true),
                 Key::A if m.command && free => {
                     self.marks = self.view.iter().map(|i| self.items[*i as usize].path.clone()).collect();
                 }
@@ -754,7 +907,10 @@ impl App {
                 Key::Enter if !typing => self.open(),
                 Key::Backspace if !typing => self.step(false),
                 Key::Space if !typing => self.toggle_peek(),
-                Key::F5 => self.refresh(),
+                Key::F5 => {
+                    self.thumbs.clear();
+                    self.refresh();
+                }
                 Key::F if m.command => self.focus_query = true,
                 Key::H if m.command => {
                     self.hidden = !self.hidden;
@@ -808,6 +964,7 @@ impl App {
         p.text(at + vec2(32.0, 0.0), Align2::LEFT_CENTER, "すいすい", bold(17.0), k.text);
         let mut y = r.top() + TOP + 8.0;
         let mut go = None;
+        let mut tab = None;
         let mut zones = vec![];
         let mut row = |ui: &mut egui::Ui, y: f32, h: f32, name: &str, path: &Path, on: bool| {
             let rr = Rect::from_min_size(pos2(r.left() + 10.0, y), vec2(r.width() - 20.0, h));
@@ -818,6 +975,9 @@ impl App {
             ui.painter().with_clip_rect(rr).text(pos2(rr.left() + 14.0, y + 17.0), Align2::LEFT_CENTER, name, if on { bold(14.0) } else { plain(14.0) }, k.text);
             if resp.clicked() {
                 go = Some(path.to_path_buf());
+            }
+            if resp.middle_clicked() {
+                tab = Some(path.to_path_buf());
             }
             zones.push((rr, path.to_path_buf()));
         };
@@ -840,6 +1000,9 @@ impl App {
             y += 38.0;
         }
         self.zones.extend(zones);
+        if let Some(d) = tab {
+            self.new_tab(d, true);
+        }
         // いちばん下に、版とアップデート
         let low = Rect::from_min_size(pos2(r.left() + 10.0, r.bottom() - 40.0), vec2(r.width() - 20.0, 30.0));
         let set = low.translate(vec2(0.0, -32.0));
@@ -882,18 +1045,28 @@ impl App {
         if self.icon_button(ui, pos2(x + 72.0, y), "1つ上へ（Alt+↑）", self.dir.parent().is_some(), k, &[&[(-5.0, -0.5), (0.0, -5.5), (5.0, -0.5)], &[(0.0, -5.0), (0.0, 6.0)]]) {
             self.up();
         }
+        if self.icon_button(ui, pos2(x + 108.0, y), "新しいタブ（Ctrl+T）", true, k, &[&[(-5.0, 0.0), (5.0, 0.0)], &[(0.0, -5.0), (0.0, 5.0)]]) {
+            self.new_tab(self.dir.clone(), false);
+        }
+        let grid: &[&[(f32, f32)]] = &[&[(-5.5, -5.5), (-1.5, -5.5), (-1.5, -1.5), (-5.5, -1.5), (-5.5, -5.5)], &[(1.5, -5.5), (5.5, -5.5), (5.5, -1.5), (1.5, -1.5), (1.5, -5.5)], &[(-5.5, 1.5), (-1.5, 1.5), (-1.5, 5.5), (-5.5, 5.5), (-5.5, 1.5)], &[(1.5, 1.5), (5.5, 1.5), (5.5, 5.5), (1.5, 5.5), (1.5, 1.5)]];
+        let lines: &[&[(f32, f32)]] = &[&[(-6.0, -4.5), (6.0, -4.5)], &[(-6.0, 0.0), (6.0, 0.0)], &[(-6.0, 4.5), (6.0, 4.5)]];
+        if self.icon_button(ui, pos2(r.right() - 64.0, y), if self.grid { "一覧で見る（Ctrl+1）" } else { "絵で見る（Ctrl+2）" }, true, k, if self.grid { lines } else { grid }) {
+            self.set_grid(!self.grid);
+        }
         let dark = ui.visuals().dark_mode;
         let sun: &[&[(f32, f32)]] = &[&[(0.0, -4.0), (3.5, -2.0), (3.5, 2.0), (0.0, 4.0), (-3.5, 2.0), (-3.5, -2.0), (0.0, -4.0)], &[(0.0, -7.5), (0.0, -6.0)], &[(0.0, 7.5), (0.0, 6.0)], &[(-7.5, 0.0), (-6.0, 0.0)], &[(7.5, 0.0), (6.0, 0.0)]];
         let moon: &[&[(f32, f32)]] = &[&[(1.5, -6.0), (-2.8, -4.6), (-5.0, -0.8), (-4.0, 3.4), (-0.4, 5.8), (3.6, 5.0), (5.8, 2.2), (2.4, 2.4), (-0.2, 0.2), (-0.4, -3.2), (1.5, -6.0)]];
         if self.icon_button(ui, pos2(r.right() - 28.0, y), if dark { "明るい色にする" } else { "暗い色にする" }, true, k, if dark { sun } else { moon }) {
             let t = if dark { egui::Theme::Light } else { egui::Theme::Dark };
             ui.ctx().set_theme(t);
+            self.conf.dark = Some(!dark);
+            self.conf.save();
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::SetTheme(if dark { egui::SystemTheme::Light } else { egui::SystemTheme::Dark }));
         }
 
         // 検索
         let w = (r.width() * 0.34).clamp(190.0, 340.0);
-        let s = Rect::from_min_size(pos2(r.right() - 52.0 - w, y - 17.0), vec2(w, 34.0));
+        let s = Rect::from_min_size(pos2(r.right() - 88.0 - w, y - 17.0), vec2(w, 34.0));
         let id = egui::Id::unique("query");
         let has = ui.memory(|m| m.has_focus(id));
         ui.painter().rect_filled(s, 10.0, k.raise);
@@ -942,7 +1115,7 @@ impl App {
         }
 
         // 今いる場所。入りきらないときは手前から省く
-        let area = Rect::from_min_max(pos2(x + 100.0, r.top()), pos2(s.left() - 12.0, r.bottom()));
+        let area = Rect::from_min_max(pos2(x + 136.0, r.top()), pos2(s.left() - 12.0, r.bottom()));
         let mut parts: Vec<(String, PathBuf)> = self.dir.ancestors().map(|a| (a.file_name().map_or_else(|| a.display().to_string(), |n| n.to_string_lossy().into_owned()), a.to_path_buf())).collect();
         parts.reverse();
         let p = ui.painter().with_clip_rect(area);
@@ -1011,15 +1184,21 @@ impl App {
 
     fn list(&mut self, ui: &mut egui::Ui, r: Rect, k: &Colors, dt: f32) -> bool {
         self.rows = r;
-        let all = self.view.len() as f32 * ROW + 16.0;
+        self.fit(r);
+        let all = self.view.len().div_ceil(self.cols) as f32 * self.cell.y + 16.0;
         let most = (all - r.height()).max(0.0);
         let mut busy = false;
         let over = ui.rect_contains_pointer(r) && !self.peek;
+        let mut zoom = 0.0;
         if over {
             ui.input(|i| {
                 for e in &i.events {
                     if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = e {
                         if modifiers.command {
+                            // Ctrl+ホイールで、絵の大きさを変える
+                            if self.grid {
+                                zoom += delta.y * if *unit == egui::MouseWheelUnit::Point { 0.4 } else { 9.0 };
+                            }
                             continue;
                         }
                         match unit {
@@ -1035,6 +1214,10 @@ impl App {
                 }
             });
         }
+        if zoom != 0.0 {
+            self.conf.tile = (self.conf.tile + zoom).clamp(88.0, 288.0);
+            self.resized = Some(Instant::now());
+        }
         self.scroll.to = self.scroll.to.clamp(0.0, most);
         // 何千行も先へ動くときは、途中を省く
         let far = r.height() * 2.5;
@@ -1043,7 +1226,7 @@ impl App {
         }
         if self.lively {
             busy |= self.scroll.step(dt, 22.0, 0.25);
-            busy |= self.pill.step(dt, 34.0, 0.2);
+            busy |= self.pill.step(dt, 34.0, 0.2) | self.pill_x.step(dt, 34.0, 0.2);
             busy |= self.glow.step(dt, 30.0, 0.01);
             if self.enter < 1.0 {
                 self.enter = (self.enter + dt / 0.34).min(1.0);
@@ -1052,31 +1235,37 @@ impl App {
         } else {
             self.scroll.jump(self.scroll.to);
             self.pill.jump(self.pill.to);
+            self.pill_x.jump(self.pill_x.to);
             self.glow.jump(self.glow.to);
             self.enter = 1.0;
         }
 
         let resp = ui.interact(r, ui.scope_id().with("rows"), Sense::click_and_drag());
-        let under = |p: Pos2| r.contains(p).then(|| ((p.y - r.top() + self.scroll.x - 6.0) / ROW).floor()).filter(|i| *i >= 0.0 && (*i as usize) < self.view.len()).map(|i| i as usize);
+        let under = |p: Pos2| r.contains(p).then(|| self.hit(pos2(p.x - r.left() - 10.0, p.y - r.top() + self.scroll.x - 6.0))).flatten();
         let hover = resp.hover_pos().filter(|_| !self.peek).and_then(under);
         let clicked = resp.interact_pointer_pos().and_then(under);
         let p = ui.painter().with_clip_rect(r);
         let top = r.top() + 6.0 - self.scroll.x;
-        let line = |y: f32| Rect::from_min_size(pos2(r.left() + 10.0, y), vec2(r.width() - 24.0, ROW));
+        let (cell, cols, grid) = (self.cell, self.cols, self.grid);
+        // i 番目の行（絵のときは1ます）。塗るときの形
+        let line = |i: usize| {
+            let q = Rect::from_min_size(pos2(r.left() + 10.0 + (i % cols) as f32 * cell.x, top + (i / cols) as f32 * cell.y), cell);
+            if grid { q.shrink(4.0) } else { q.shrink2(vec2(0.0, 1.0)) }
+        };
         let mods = ui.input(|i| i.modifiers);
         if let Some(i) = hover.filter(|_| self.drag.is_none() && self.band.is_none()) {
-            p.rect_filled(line(top + i as f32 * ROW).shrink2(vec2(0.0, 1.0)), 9.0, k.hover);
+            p.rect_filled(line(i), 9.0, k.hover);
         }
         if self.pick.is_some() {
             // 速く動くほど少し伸びる
-            let long = (self.pill.v.abs() * 0.006).min(14.0);
-            let pr = line(top + self.pill.x).shrink2(vec2(0.0, 1.0)).expand2(vec2(0.0, long / 2.0));
+            let long = if grid { 0.0 } else { (self.pill.v.abs() * 0.006).min(14.0) };
+            let pr = line(0).translate(vec2(self.pill_x.x, self.pill.x)).expand2(vec2(0.0, long / 2.0));
             p.rect_filled(pr, 9.0, k.pick.gamma_multiply(self.glow.x.clamp(0.0, 1.0)));
         }
         let (date, size) = Self::columns(r);
         let now = SystemTime::now();
-        let first = ((self.scroll.x - 6.0) / ROW).floor().max(0.0) as usize;
-        let count = (r.height() / ROW) as usize + 2;
+        let first = ((self.scroll.x - 6.0) / cell.y).floor().max(0.0) as usize * cols;
+        let count = ((r.height() / cell.y) as usize + 2) * cols;
         // まとめて選んでいる行。となり同士はつなげて見せる
         if self.marks.len() > 1 || self.pick.is_none() {
             let on = |i: usize| i < self.view.len() && self.marks.contains(&self.items[self.view[i] as usize].path);
@@ -1087,11 +1276,11 @@ impl App {
                     continue;
                 }
                 let from = i;
-                while i < self.view.len().min(first + count) && on(i) {
+                i += 1;
+                while !grid && i < self.view.len().min(first + count) && on(i) {
                     i += 1;
                 }
-                let a = line(top + from as f32 * ROW);
-                p.rect_filled(Rect::from_min_max(a.min + vec2(0.0, 1.0), pos2(a.right(), top + i as f32 * ROW - 1.0)), 9.0, k.pick.gamma_multiply(0.72));
+                p.rect_filled(line(from).union(line(i - 1)), 9.0, k.pick.gamma_multiply(0.72));
             }
         }
         let mut done = None;
@@ -1101,13 +1290,36 @@ impl App {
             let t = ((self.enter * 1.5 - n.min(16) as f32 * 0.03).clamp(0.0, 1.0) - 1.0).powi(3) + 1.0;
             let dx = (1.0 - t) * 26.0 * self.way;
             let a = t * if e.hidden || self.cut.contains(&e.path) { 0.5 } else { 1.0 };
-            let y = top + i as f32 * ROW + ROW / 2.0;
             let mut q = p.clone();
             q.multiply_opacity(a);
+            if grid {
+                let c = line(i);
+                if e.dir {
+                    self.zones.push((c.intersect(r), e.path.clone()));
+                }
+                let px = ((self.conf.tile * ui.ctx().pixels_per_point() / 64.0).ceil() as u32 * 64).min(512);
+                let tex = if e.dir { None } else { self.thumbs.get(e, px) };
+                let c = c.translate(vec2(dx, 0.0));
+                let pic = Rect::from_min_size(c.min + vec2(8.0, 8.0), vec2(c.width() - 16.0, c.height() - 56.0));
+                Self::tile(&q, e, pic, tex, k);
+                let name = Rect::from_min_max(pos2(c.left() + 6.0, pic.bottom() + 6.0), pos2(c.right() - 6.0, c.bottom() - 2.0));
+                if let Some(ed) = self.edit.as_mut().filter(|x| x.path == e.path) {
+                    done = Self::name_field(ui, ed, Rect::from_min_size(name.min, vec2(name.width(), 28.0)), k);
+                    continue;
+                }
+                let mut job = egui::text::LayoutJob::simple(e.name.clone(), plain(13.0), k.text, name.width());
+                job.halign = egui::Align::Center;
+                job.wrap.max_rows = 2;
+                job.wrap.break_anywhere = true;
+                let g = q.layout_job(job);
+                q.with_clip_rect(name.intersect(r)).galley(name.center_top(), g, k.text);
+                continue;
+            }
+            let y = top + i as f32 * ROW + ROW / 2.0;
             let ic = pos2(r.left() + 34.0 + dx, y);
             if e.dir {
                 look::folder(&q, ic, 20.0, k);
-                self.zones.push((line(y - ROW / 2.0).intersect(r), e.path.clone()));
+                self.zones.push((line(i).intersect(r), e.path.clone()));
             } else {
                 look::sheet(&q, ic, 20.0, &files::ext(&e.name), k);
             }
@@ -1129,6 +1341,13 @@ impl App {
             if !e.dir {
                 q.text(pos2(size + dx, y), Align2::RIGHT_CENTER, files::size(e.size), plain(13.0), k.soft);
             }
+        }
+        self.thumbs.flush(&self.tx, &self.wake);
+        if self.resized.is_some_and(|t| t.elapsed() > Duration::from_millis(600)) {
+            self.resized = None;
+            self.conf.save();
+        } else if self.resized.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(650));
         }
         if self.view.is_empty() && self.asked.is_none() {
             let searching = self.deep_now.is_some_and(|d| !d.1);
@@ -1175,6 +1394,9 @@ impl App {
             }
             ui.memory_mut(|m| m.surrender_focus(egui::Id::unique("query")));
         }
+        if let Some(p) = resp.middle_clicked().then_some(clicked).flatten().and_then(|i| self.path_at(i)).filter(|p| p.is_dir()) {
+            self.new_tab(p, true);
+        }
         busy |= self.dragging(ui, &resp, r, date, most, k);
         if resp.double_clicked() && clicked.is_some() {
             self.open();
@@ -1182,6 +1404,7 @@ impl App {
         let mut act = 0;
         let many = self.marks.len();
         let can = self.error.is_none();
+        let folder = many == 1 && self.picked().is_some_and(|e| e.dir);
         resp.context_menu(|ui| {
             ui.set_min_width(230.0);
             ui.spacing_mut().interact_size.y = 28.0;
@@ -1194,6 +1417,9 @@ impl App {
             if many > 0 {
                 row(ui, 1, "開く", "Enter", true);
                 row(ui, 2, "中をのぞく", "スペース", many == 1);
+                if folder {
+                    row(ui, 14, "新しいタブで開く", "中ボタン", true);
+                }
                 ui.separator();
                 row(ui, 5, "切り取り", "Ctrl+X", true);
                 row(ui, 6, "コピー", "Ctrl+C", true);
@@ -1231,6 +1457,7 @@ impl App {
             (11, _) => self.undo(),
             (12, Some(p)) => shell::properties(&p, self.window),
             (13, _) => self.refresh(),
+            (14, Some(p)) => self.new_tab(p, true),
             _ => {}
         }
 
@@ -1249,6 +1476,74 @@ impl App {
             ui.painter().rect_filled(Rect::from_min_size(pos2(track.right() - w - 1.0, y), vec2(w, h)), w / 2.0, k.soft.gamma_multiply(0.45 + 0.3 * a));
         }
         busy
+    }
+
+    /// 絵で並べるときの1つ分
+    fn tile(p: &egui::Painter, e: &Entry, r: Rect, tex: Option<egui::TextureHandle>, k: &Colors) {
+        let small = (r.height() * 0.62).min(96.0);
+        let ext = files::ext(&e.name);
+        let Some(t) = tex else {
+            return if e.dir { look::folder(p, r.center(), small * 1.15, k) } else { look::sheet(p, r.center(), small, &ext, k) };
+        };
+        let s = t.resolution_vec2();
+        let icon = matches!(ext.as_str(), "exe" | "lnk" | "msi" | "url" | "ico");
+        let room = if icon { vec2(small, small) } else { r.size() };
+        let q = Rect::from_center_size(r.center(), s * (room.x / s.x).min(room.y / s.y));
+        let round = if icon { 0.0 } else { 7.0 };
+        p.add(egui::epaint::RectShape::filled(q, round, Color32::WHITE).with_texture(t.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))));
+        if matches!(ext.as_str(), "mp4" | "mov" | "mkv" | "webm" | "avi" | "wmv" | "m4v") {
+            let c = q.right_bottom() - vec2(17.0, 17.0);
+            p.circle_filled(c, 11.0, Color32::from_black_alpha(150));
+            p.add(egui::Shape::convex_polygon(vec![c + vec2(-3.2, -5.0), c + vec2(5.2, 0.0), c + vec2(-3.2, 5.0)], Color32::WHITE, Stroke::NONE));
+        }
+    }
+
+    fn strip(&mut self, ui: &mut egui::Ui, r: Rect, k: &Colors) {
+        ui.painter().rect_filled(r, 0.0, k.side);
+        let n = self.tabs.len();
+        let w = ((r.width() - 16.0) / n as f32).min(220.0);
+        let (mut go, mut close) = (None, None);
+        for i in 0..n {
+            let on = i == self.tab;
+            let dir = if on { self.dir.clone() } else { self.tabs[i].dir.clone() };
+            let t = Rect::from_min_size(pos2(r.left() + 8.0 + i as f32 * w, r.top() + 6.0), vec2(w - 4.0, r.height() - 6.0));
+            let resp = ui.interact(t, ui.scope_id().with(("tab", i)), Sense::click()).on_hover_text(dir.display().to_string());
+            let a = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+            let round = egui::CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 };
+            ui.painter().rect_filled(t, round, if on { k.back } else { k.raise.gamma_multiply(0.35 + 0.5 * a) });
+            let name = dir.file_name().map_or_else(|| dir.display().to_string(), |n| n.to_string_lossy().into_owned());
+            let mut job = egui::text::LayoutJob::simple_singleline(name, if on { bold(13.0) } else { plain(13.0) }, if on { k.text } else { k.soft });
+            job.wrap = egui::text::TextWrapping::truncate_at_width((t.width() - 44.0).max(10.0));
+            let g = ui.painter().layout_job(job);
+            ui.painter().galley(pos2(t.left() + 14.0, t.center().y - g.size().y / 2.0), g, k.text);
+            let x = Rect::from_center_size(pos2(t.right() - 17.0, t.center().y), vec2(22.0, 22.0));
+            if (on || resp.hovered()) && t.width() > 70.0 {
+                let c = ui.interact(x, ui.scope_id().with(("tab x", i)), Sense::click());
+                if c.hovered() {
+                    ui.painter().rect_filled(x, 7.0, k.pick);
+                }
+                for d in [[(-3.5, -3.5), (3.5, 3.5)], [(-3.5, 3.5), (3.5, -3.5)]] {
+                    look::stroke(ui.painter(), x.center(), &d, 1.0, if c.hovered() { k.text } else { k.soft });
+                }
+                if c.clicked() {
+                    close = Some(i);
+                }
+            }
+            if resp.clicked() {
+                go = Some(i);
+            }
+            if resp.middle_clicked() {
+                close = Some(i);
+            }
+            if !on {
+                self.zones.push((t, dir));
+            }
+        }
+        if let Some(i) = close {
+            self.close_tab(i, ui.ctx());
+        } else if let Some(i) = go {
+            self.switch(i);
+        }
     }
 
     /// 名前を打つ欄。終わったら Some(決めたか)
@@ -1276,15 +1571,14 @@ impl App {
     fn dragging(&mut self, ui: &mut egui::Ui, resp: &egui::Response, r: Rect, date: f32, most: f32, k: &Colors) -> bool {
         let ctx = ui.ctx().clone();
         // 中身の中での場所。送っても、始めた場所がずれない
-        let inside = |p: Pos2, scroll: f32| pos2(p.x, p.y - r.top() + scroll - 6.0);
+        let inside = |p: Pos2, scroll: f32| pos2(p.x - r.left() - 10.0, p.y - r.top() + scroll - 6.0);
         if resp.drag_started_by(egui::PointerButton::Primary) && !self.peek && self.edit.is_none() {
             if let Some(from) = ctx.input(|i| i.pointer.press_origin()) {
                 let c = inside(from, self.scroll.x);
-                let i = (c.y / ROW).floor();
-                let hit = (i >= 0.0 && (i as usize) < self.view.len()).then_some(i as usize);
+                let hit = self.hit(c);
                 let marked = hit.and_then(|i| self.path_at(i)).is_some_and(|p| self.marks.contains(&p));
                 match hit {
-                    Some(i) if marked || from.x < date - 14.0 => {
+                    Some(i) if marked || self.grid || from.x < date - 14.0 => {
                         if !marked {
                             self.choose(i, false);
                         }
@@ -1310,12 +1604,15 @@ impl App {
                 busy = true;
             }
             let to = inside(at, self.scroll.x);
-            let (a, b) = ((from.y.min(to.y) / ROW).floor().max(0.0) as usize, (from.y.max(to.y) / ROW).ceil().max(0.0) as usize);
+            let area = Rect::from_two_pos(from, to);
+            let (a, b) = ((area.top() / self.cell.y).floor().max(0.0) as usize, (area.bottom() / self.cell.y).ceil().max(0.0) as usize);
             self.marks = keep;
-            for i in a..b.min(self.view.len()) {
-                self.marks.extend(self.path_at(i));
+            for i in a * self.cols..(b * self.cols).min(self.view.len()) {
+                if !self.grid || Rect::from_min_size(self.cell_at(i).to_pos2(), self.cell).shrink(8.0).intersects(area) {
+                    self.marks.extend(self.path_at(i));
+                }
             }
-            let out = |p: Pos2| pos2(p.x, p.y + r.top() - self.scroll.x + 6.0);
+            let out = |p: Pos2| pos2(p.x + r.left() + 10.0, p.y + r.top() - self.scroll.x + 6.0);
             let q = Rect::from_two_pos(out(from), out(to));
             ui.painter().with_clip_rect(r).rect(q, 5.0, k.main.gamma_multiply(0.14), Stroke::new(1.0, k.main), egui::StrokeKind::Inside);
             if !ctx.input(|i| i.pointer.primary_down()) {
@@ -1323,7 +1620,9 @@ impl App {
                 self.pick = (0..self.view.len()).find(|i| self.path_at(*i).is_some_and(|p| self.marks.contains(&p)));
                 if let Some(i) = self.pick {
                     self.anchor = i;
-                    self.pill.jump(i as f32 * ROW);
+                    let at = self.cell_at(i);
+                    self.pill_x.jump(at.x);
+                    self.pill.jump(at.y);
                     self.glow.to = 1.0;
                 }
             }
@@ -1641,8 +1940,12 @@ impl eframe::App for App {
         }
         self.zones.clear();
         let full = ui.max_rect();
-        let main = Rect::from_min_max(pos2(full.left() + SIDE, full.top()), full.max);
+        let mut main = Rect::from_min_max(pos2(full.left() + SIDE, full.top()), full.max);
         ui.painter().rect_filled(main, 0.0, k.back);
+        if self.tabs.len() > 1 {
+            self.strip(ui, Rect::from_min_size(main.min, vec2(main.width(), TABS)), &k);
+            main.min.y += TABS;
+        }
         let foot = Rect::from_min_max(pos2(main.left(), main.bottom() - FOOT), main.max);
         let head = Rect::from_min_size(pos2(main.left(), main.top() + TOP), vec2(main.width(), HEAD));
         self.side(ui, Rect::from_min_max(full.min, pos2(main.left(), full.bottom())), &k);

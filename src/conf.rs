@@ -1,0 +1,69 @@
+//! 覚えておく設定。フォルダーごとの見せ方、絵の大きさ、色。
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+pub struct Conf {
+    /// 絵で並べるかどうかを、自分で決めたフォルダー
+    pub grid: HashMap<PathBuf, bool>,
+    pub tile: f32,
+    pub dark: Option<bool>,
+}
+fn file() -> Option<PathBuf> {
+    Some(dirs::data_local_dir()?.join("Suisui").join("settings.txt"))
+}
+impl Conf {
+    pub fn load() -> Conf {
+        Conf::read(&file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default())
+    }
+    fn read(s: &str) -> Conf {
+        let mut c = Conf { grid: HashMap::new(), tile: 148.0, dark: None };
+        for l in s.lines() {
+            match l.split_once('=') {
+                Some(("grid", p)) => drop(c.grid.insert(p.into(), true)),
+                Some(("list", p)) => drop(c.grid.insert(p.into(), false)),
+                Some(("tile", v)) => c.tile = v.parse().ok().filter(|v: &f32| v.is_finite()).unwrap_or(148.0).clamp(88.0, 288.0),
+                Some(("dark", v)) => c.dark = Some(v == "1"),
+                _ => {}
+            }
+        }
+        c
+    }
+    fn text(&self) -> String {
+        let mut s = format!("tile={}\n", self.tile);
+        if let Some(d) = self.dark {
+            s += &format!("dark={}\n", d as u8);
+        }
+        let mut v: Vec<_> = self.grid.iter().collect();
+        v.sort();
+        v.iter().for_each(|(p, g)| s += &format!("{}={}\n", if **g { "grid" } else { "list" }, p.display()));
+        s
+    }
+    pub fn save(&mut self) {
+        // なくなったフォルダーのことは忘れる
+        if self.grid.len() > 500 {
+            self.grid.retain(|p, _| p.is_dir());
+        }
+        let Some(f) = file() else { return };
+        let _ = std::fs::create_dir_all(f.parent().unwrap_or(Path::new(".")));
+        let new = f.with_extension("new");
+        if std::fs::write(&new, self.text()).is_ok() {
+            let _ = std::fs::rename(new, f);
+        }
+    }
+    /// 決めていなければ、写真とビデオの中だけ絵で並べる
+    pub fn grid(&self, d: &Path) -> bool {
+        self.grid.get(d).copied().unwrap_or_else(|| [dirs::picture_dir(), dirs::video_dir()].into_iter().flatten().any(|p| d.starts_with(p)))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn round_trip() {
+        let mut c = Conf::read("tile=999\ndark=1\ngrid=/a=b/素材\nlist=/c\nごみ\ntile");
+        assert_eq!((c.tile, c.dark), (288.0, Some(true)));
+        c.tile = 120.0;
+        let d = Conf::read(&c.text());
+        assert_eq!((d.tile, d.dark, d.grid(Path::new("/a=b/素材")), d.grid(Path::new("/c"))), (120.0, Some(true), true, false));
+    }
+}
