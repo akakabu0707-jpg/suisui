@@ -39,6 +39,11 @@ pub enum Preview {
 }
 
 pub enum Msg {
+    /// ほかのアプリの項目で、すいすいがやること
+    Menu(String),
+    /// 「ファイルの場所を表示」で選ぶもの。true なら、ほかの選択はやめる
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Select(PathBuf, bool),
     Listed { gen: u64, dir: PathBuf, result: Result<Vec<Entry>, String>, took: Duration },
     Found { gen: u64, items: Vec<Entry>, done: bool, full: bool },
     Preview { gen: u64, what: Preview },

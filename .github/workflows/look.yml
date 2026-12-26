@@ -1,0 +1,22 @@
+name: look
+on: [push]
+permissions:
+  contents: read
+jobs:
+  look:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --release --locked
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PYTHONIOENCODING: utf-8
+          PYTHONUNBUFFERED: 1
+        run: |
+          gh release download --repo pal1000/mesa-dist-win --pattern "*release-msvc.7z" --output mesa.7z
+          7z x mesa.7z -omesa -y | Out-Null
+          Copy-Item mesa/x64/*.dll target/release/
+          pip install pillow | Out-Null
+          python look/go.py

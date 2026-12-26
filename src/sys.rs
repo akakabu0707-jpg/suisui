@@ -48,6 +48,14 @@ mod os {
             ShellExecuteW(std::ptr::null_mut(), std::ptr::null(), wide(p.as_os_str()).as_ptr(), std::ptr::null(), dir.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()), SW_SHOWNORMAL);
         });
     }
+    /// 「プログラムから開く」の窓
+    pub fn open_with(p: &Path) {
+        let p = p.to_path_buf();
+        std::thread::spawn(move || unsafe {
+            CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+            ShellExecuteW(std::ptr::null_mut(), wide("openas".as_ref()).as_ptr(), wide(p.as_os_str()).as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+        });
+    }
     pub fn reveal(p: &Path) {
         // ファイル名に「"」は使えないので、これで必ず1つの引数になる
         let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", p.display())).spawn();
@@ -157,6 +165,9 @@ mod os {
     }
     pub fn open(p: &Path) {
         eprintln!("open {}", p.display());
+    }
+    pub fn open_with(p: &Path) {
+        eprintln!("open with {}", p.display());
     }
     pub fn reveal(p: &Path) {
         eprintln!("reveal {}", p.display());

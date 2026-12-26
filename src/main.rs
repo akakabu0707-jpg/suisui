@@ -4,7 +4,11 @@ mod claim;
 mod conf;
 mod files;
 mod look;
+mod many;
+mod menu;
 mod ops;
+mod pack;
+mod select;
 mod shell;
 mod sys;
 mod thumbs;
@@ -112,6 +116,10 @@ struct App {
     cut: HashSet<PathBuf>,
     undo: Vec<ops::Done>,
     working: usize,
+    /// zipの進み具合
+    progs: Vec<Arc<pack::Prog>>,
+    /// まとめて名前を変える窓
+    many: Option<many::Many>,
     toast: Option<Toast>,
     edit: Option<Edit>,
     drag: Option<Drag>,
@@ -305,6 +313,8 @@ impl App {
             cut: HashSet::new(),
             undo: vec![],
             working: 0,
+            progs: vec![],
+            many: None,
             toast: None,
             edit: None,
             drag: None,
@@ -380,6 +390,7 @@ impl App {
         if let Some(q) = args.next() {
             (a.query, a.deep) = (q, true);
         }
+        select::listen(a.window, a.watched.clone(), a.tx.clone(), a.wake.clone());
         a.ask(start);
         a
     }
@@ -453,6 +464,39 @@ impl App {
             wake();
         });
     }
+    /// zipの仕事。f は別のスレッドで動く
+    fn pack(&mut self, what: String, f: impl FnOnce(&pack::Prog) -> ops::Report + Send + 'static) {
+        let p = Arc::new(pack::Prog { what, ..Default::default() });
+        self.progs.push(p.clone());
+        self.working += 1;
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        ops::work(move || f(&p), move |report| {
+            let _ = tx.send(Msg::Did { undo: false, report });
+            wake();
+        });
+    }
+    fn zip(&mut self) {
+        let items = self.targets();
+        if items.is_empty() {
+            return;
+        }
+        // 探した結果など、場所がばらばらのときは、今いるフォルダーに作る
+        let to = items[0].parent().filter(|d| items.iter().all(|p| p.parent() == Some(d))).map_or(self.dir.clone(), Path::to_path_buf);
+        self.pack(if items.len() == 1 { format!("「{}」をzipに", many::name_of(&items[0])) } else { format!("{}個をzipに", items.len()) }, move |p| pack::zip(&items, &to, p));
+    }
+    fn unzip(&mut self) {
+        for f in self.targets().into_iter().filter(|p| pack::can_open(&files::ext(&many::name_of(p)))).take(10) {
+            self.pack(format!("「{}」を展開", many::name_of(&f)), move |p| pack::unzip(&f, p));
+        }
+    }
+    /// ほかのアプリの項目を出す。何も選んでいなければ、フォルダーの何もないところの項目
+    fn more(&mut self) {
+        let (tx, wake) = (self.tx.clone(), self.wake.clone());
+        menu::open(self.targets(), self.dir.clone(), move |s| {
+            let _ = tx.send(Msg::Menu(s));
+            wake();
+        });
+    }
     fn trash(&mut self) {
         let items = self.targets();
         if !items.is_empty() {
@@ -502,6 +546,11 @@ impl App {
         }
     }
     fn rename(&mut self) {
+        if self.marks.len() > 1 {
+            let items = self.view.iter().map(|i| &self.items[*i as usize]).filter(|e| self.marks.contains(&e.path)).map(|e| (e.path.clone(), e.dir)).collect();
+            self.many = Some(many::Many::new(items));
+            return;
+        }
         if let Some(i) = self.pick {
             // 欄が全部見えるところまで送る
             let marks = std::mem::take(&mut self.marks);
@@ -531,6 +580,11 @@ impl App {
     }
     fn did(&mut self, undo: bool, r: ops::Report) {
         self.working = self.working.saturating_sub(1);
+        // 終わったものは、もう持ち主が自分だけ
+        self.progs.retain(|p| Arc::strong_count(p) > 1);
+        if r.quiet {
+            self.say("やめました。途中までのものは片付けました", false);
+        }
         if let Some(d) = r.done.filter(|_| !undo) {
             let n = d.pairs.len();
             let one = d.pairs[0].1.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -541,6 +595,9 @@ impl App {
                 Kind::Move => format!("{what}を動かしました"),
                 Kind::Trash => format!("{what}をごみ箱に入れました"),
                 Kind::Make => "フォルダーを作りました".into(),
+                Kind::Pack => format!("{what}を作りました"),
+                Kind::Unpack => format!("{what}に展開しました"),
+                Kind::Rename if n > 1 => format!("{n}個の名前を変えました"),
                 Kind::Rename if files::ext(&was) != files::ext(&one) => format!("名前を「{one}」にしました（拡張子が変わりました）"),
                 Kind::Rename => format!("名前を「{one}」にしました"),
             };
@@ -891,6 +948,30 @@ impl App {
                     }
                 }
                 Msg::Did { undo, report } => self.did(undo, report),
+                Msg::Select(p, only) => {
+                    if only {
+                        self.next.clear();
+                    }
+                    self.next.push(p.clone());
+                    if self.asked.is_none() {
+                        if p.parent() != Some(&self.dir) || !self.query.is_empty() {
+                            self.query.clear();
+                            self.back.push(self.here());
+                        }
+                        self.ask(p.parent().unwrap_or(&p).to_path_buf());
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                Msg::Menu(s) => match s.as_str() {
+                    "delete" => self.trash(),
+                    "rename" => self.rename(),
+                    "cut" => self.copy(true),
+                    "copy" => self.copy(false),
+                    "done" => {}
+                    "" => self.say("ほかのアプリの項目が、途中で止まりました。すいすいは無事です", true),
+                    e => self.say(format!("できませんでした（{}）", e.trim_start_matches("error ")), true),
+                },
                 Msg::Thumb { path, time, px, pic } => self.thumbs.put(ctx, path, time, px, pic),
                 Msg::Listed { gen, dir, result, took } if self.list_gen.is(gen) => {
                     self.asked = None;
@@ -1702,9 +1783,15 @@ impl App {
         let many = self.marks.len();
         let can = self.error.is_none();
         let folder = many == 1 && self.picked().is_some_and(|e| e.dir);
+        let packed = self.targets().iter().take(200).any(|p| pack::can_open(&files::ext(&many::name_of(p))));
         let two = self.other.is_some();
         let pinned = self.targets().first().is_some_and(|p| self.conf.pins.contains(p));
-        resp.context_menu(|ui| {
+        // Shiftを押しながらの右クリックは、ほかのアプリの項目をすぐ出す
+        if resp.secondary_clicked() && mods.shift && can {
+            act = 22;
+        }
+        let menu = if mods.shift { egui::Popup::context_menu(&resp).open_memory(None) } else { egui::Popup::context_menu(&resp) };
+        menu.show(|ui| {
             ui.set_min_width(230.0);
             ui.spacing_mut().interact_size.y = 28.0;
             let mut row = |ui: &mut egui::Ui, n: i32, s: &str, key: &str, on: bool| {
@@ -1716,9 +1803,12 @@ impl App {
             if many > 0 {
                 row(ui, 1, "開く", "Enter", true);
                 row(ui, 2, "中をのぞく", "スペース", many == 1);
+                if many == 1 && !folder {
+                    row(ui, 19, "プログラムから開く", "", true);
+                }
                 if folder {
                     row(ui, 14, "新しいタブで開く", "中ボタン", true);
-                row(ui, 18, "となりで開く", "Ctrl+Enter", true);
+                    row(ui, 18, "となりで開く", "Ctrl+Enter", true);
                 }
                 ui.separator();
                 row(ui, 5, "切り取り", "Ctrl+X", true);
@@ -1727,7 +1817,11 @@ impl App {
             row(ui, 7, "貼り付け", "Ctrl+V", can);
             ui.separator();
             if many > 0 {
-                row(ui, 8, "名前を変える", "F2", many == 1);
+                row(ui, 8, if many > 1 { "まとめて名前を変える" } else { "名前を変える" }, "F2", true);
+                row(ui, 20, "zipにまとめる", "", can);
+                if packed {
+                    row(ui, 21, "ここに展開", "", can);
+                }
                 row(ui, 9, if many > 1 { "まとめてごみ箱へ" } else { "ごみ箱へ" }, "Delete", true);
                 ui.separator();
             }
@@ -1749,6 +1843,8 @@ impl App {
             } else {
                 row(ui, 13, "読み直す", "F5", true);
             }
+            ui.separator();
+            row(ui, 22, if many > 0 { "ほかのアプリの項目…" } else { "新規作成など、Windowsの項目…" }, "Shift+右クリック", can);
         });
         let path = self.targets().first().cloned();
         match (act, path) {
@@ -1766,6 +1862,10 @@ impl App {
             (12, Some(p)) => shell::properties(&p, self.window),
             (13, _) => self.refresh(),
             (14, Some(p)) => self.new_tab(p, true),
+            (19, Some(p)) => sys::open_with(&p),
+            (20, _) => self.zip(),
+            (21, _) => self.unzip(),
+            (22, _) => self.more(),
             (18, Some(p)) => {
                 self.beside = Some(p);
                 ui.ctx().request_repaint();
@@ -2064,7 +2164,7 @@ impl App {
             for (w, name, about) in [
                 (None, "左と上を、ガラスのように透かす", if self.opened { "後ろの窓や背景が、ぼけて透けます。Windowsの「透明効果」がオフだと透けません" } else { "次に開いた窓から変わります。Windowsの「透明効果」がオフだと透けません" }),
                 (Some(claim::What::Keys), "Windowsキー+Eで、すいすいを開く", "エクスプローラーの代わりに開きます"),
-                (Some(claim::What::Folders), "ほかのアプリの「フォルダーを開く」も、すいすいで", "デスクトップのフォルダーも含みます。「ファイルの場所を表示」のように、ファイルを選んだ状態で開くものは、エクスプローラーのままです"),
+                (Some(claim::What::Folders), "ほかのアプリの「フォルダーを開く」も、すいすいで", "デスクトップのフォルダーも含みます。ブラウザーなどの「ファイルの場所を表示」も、ファイルを選んだ状態で開きます。一部のアプリでは、エクスプローラーのままのことがあります"),
             ] {
                 let on = w.map_or(self.conf.glass, claim::on);
                 let text = |s: &str, f: FontId, c: Color32, w: f32| ui.painter().layout(s.into(), f, c, w);
@@ -2099,6 +2199,135 @@ impl App {
         }
     }
 
+    /// zipの進み具合と、やめるボタン
+    fn progress(&mut self, ui: &mut egui::Ui, r: Rect, k: &Colors) {
+        use std::sync::atomic::Ordering::SeqCst;
+        for (i, p) in self.progs.iter().take(4).enumerate() {
+            let b = Rect::from_min_size(pos2(r.right() - 336.0, r.bottom() - FOOT - 74.0 - i as f32 * 74.0), vec2(320.0, 64.0));
+            let resp = ui.interact(b, ui.scope_id().with(("prog", i)), Sense::click());
+            let q = ui.painter();
+            q.add(egui::Shadow { offset: [0, 5], blur: 18, spread: 0, color: Color32::from_black_alpha(80) }.as_shape(b, 12.0));
+            q.rect(b, 12.0, k.raise, Stroke::new(1.0, k.line), egui::StrokeKind::Inside);
+            let mut job = egui::text::LayoutJob::simple_singleline(p.what.clone(), plain(13.0), k.text);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(212.0);
+            let g = q.layout_job(job);
+            q.galley(b.min + vec2(16.0, 12.0), g, k.text);
+            let (done, all) = (p.done.load(SeqCst), p.all.load(SeqCst));
+            let bar = Rect::from_min_size(b.min + vec2(16.0, 42.0), vec2(212.0, 5.0));
+            q.rect_filled(bar, 2.5, k.line);
+            if all > 0 {
+                q.rect_filled(bar.with_max_x(bar.left() + 212.0 * (done as f32 / all as f32).clamp(0.02, 1.0)), 2.5, k.main);
+            } else {
+                let x = (ui.input(|i| i.time) as f32 * 0.8).fract() * 160.0;
+                q.rect_filled(Rect::from_min_size(bar.min + vec2(x, 0.0), vec2(52.0, 5.0)), 2.5, k.main);
+            }
+            let z = Rect::from_min_size(pos2(b.right() - 78.0, b.top() + 17.0), vec2(64.0, 30.0));
+            let stop = ui.interact(z, resp.id.with("stop"), Sense::click());
+            q.rect_filled(z, 8.0, if stop.hovered() { k.pick } else { k.hover });
+            q.text(z.center(), Align2::CENTER_CENTER, if p.stop.load(SeqCst) { "…" } else { "やめる" }, plain(12.5), k.text);
+            if stop.clicked() {
+                p.stop.store(true, SeqCst);
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+    }
+    /// まとめて名前を変える
+    fn many_box(&mut self, ctx: &egui::Context, k: &Colors) {
+        use many::Way;
+        let Some(m) = &mut self.many else { return };
+        let plan = m.plan();
+        let same = plan.iter().all(|(p, n)| many::name_of(p) == *n);
+        let bad = ops::many_bad(&plan);
+        let mut act = 0;
+        let w = Self::modal("many", k).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.label(egui::RichText::new(format!("{}個の名前をまとめて変える", m.items.len())).font(bold(18.0)));
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                for (way, s) in [(Way::Number, "番号を付ける"), (Way::Swap, "文字を置き換える"), (Way::Add, "前後に足す")] {
+                    let on = m.way == way;
+                    let b = egui::Button::new(egui::RichText::new(s).color(if on { k.back } else { k.text })).fill(if on { k.main } else { k.hover }).min_size(vec2(130.0, 32.0));
+                    if ui.add(b).clicked() && !on {
+                        m.way = way;
+                        m.fresh = true;
+                    }
+                }
+            });
+            ui.add_space(12.0);
+            let fresh = std::mem::take(&mut m.fresh);
+            let field = |ui: &mut egui::Ui, name: &str, s: &mut String, w: f32, first: bool| {
+                ui.label(egui::RichText::new(name).font(plain(13.0)).color(k.soft));
+                let r = ui.add(egui::TextEdit::singleline(s).font(plain(14.0)).desired_width(w).margin(vec2(8.0, 6.0)).background_color(k.back));
+                if first && fresh {
+                    r.request_focus();
+                }
+            };
+            ui.spacing_mut().interact_size.y = 32.0;
+            ui.horizontal(|ui| match m.way {
+                Way::Number => {
+                    field(ui, "名前", &mut m.base, 210.0, true);
+                    field(ui, "はじめの番号", &mut m.first, 52.0, false);
+                    ui.label(egui::RichText::new("けた").font(plain(13.0)).color(k.soft));
+                    for (s, d) in [("−", -1i32), ("＋", 1)] {
+                        if ui.add(egui::Button::new(s).min_size(vec2(28.0, 28.0))).clicked() {
+                            m.digits = (m.digits as i32 + d).clamp(1, 8) as usize;
+                        }
+                    }
+                }
+                Way::Swap => {
+                    field(ui, "探す", &mut m.find, 180.0, true);
+                    field(ui, "→ 置き換える", &mut m.with, 180.0, false);
+                }
+                Way::Add => {
+                    field(ui, "前に", &mut m.head, 180.0, true);
+                    field(ui, "後ろに", &mut m.tail, 180.0, false);
+                }
+            });
+            ui.add_space(12.0);
+            // 変わったあとの名前を、先に全部見せる
+            egui::Frame::new().fill(k.back).corner_radius(10.0).inner_margin(10.0).show(ui, |ui| {
+                ui.set_width(540.0);
+                egui::ScrollArea::vertical().max_height(220.0).auto_shrink([false, true]).show_rows(ui, 24.0, plan.len(), |ui, rows| {
+                    for i in rows {
+                        let (p, n) = &plan[i];
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
+                        let old = many::name_of(p);
+                        for (s, x, c) in [(&old, 4.0, k.soft), (n, 280.0, if bad.as_ref().is_some_and(|b| b.0 == i) { k.folder } else if old == *n { k.soft } else { k.text })] {
+                            let mut job = egui::text::LayoutJob::simple_singleline(s.clone(), plain(13.0), c);
+                            job.wrap = egui::text::TextWrapping::truncate_at_width(240.0);
+                            let g = ui.painter().layout_job(job);
+                            ui.painter().galley(pos2(r.left() + x, r.center().y - g.size().y / 2.0), g, c);
+                        }
+                        look::stroke(ui.painter(), pos2(r.left() + 262.0, r.center().y), &[(-1.5, -3.5), (2.0, 0.0), (-1.5, 3.5)], 1.0, k.soft);
+                    }
+                });
+            });
+            ui.add_space(10.0);
+            let (s, c) = match &bad {
+                Some(b) => (b.1.as_str(), k.folder),
+                None if same => ("変わるところがありません", k.soft),
+                None => ("拡張子はそのままです。Ctrl+Zで、まとめて元に戻せます", k.soft),
+            };
+            ui.label(egui::RichText::new(s).font(plain(12.5)).color(c));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let ok = bad.is_none() && !same;
+                let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                if ui.add_enabled(ok, egui::Button::new("変える").min_size(vec2(108.0, 32.0))).clicked() || ok && enter {
+                    act = 1;
+                }
+                if ui.add(egui::Button::new("やめる").min_size(vec2(92.0, 32.0))).clicked() {
+                    act = 2;
+                }
+            });
+        });
+        if act == 1 {
+            self.start(Job::Many { items: plan });
+        }
+        if act > 0 || w.should_close() {
+            self.many = None;
+        }
+    }
     /// 下に出る短い知らせ
     fn toast(&mut self, ui: &mut egui::Ui, r: Rect, k: &Colors) {
         let Some(t) = &self.toast else { return };
@@ -2293,14 +2522,14 @@ impl eframe::App for App {
         let typing = ctx.egui_wants_keyboard_input();
         let menu = egui::Popup::is_any_open(&ctx);
         // 押したほうを、操作するほうにする
-        if self.other.is_some() && !menu && !self.settings && !self.peek && self.asking.is_none() {
+        if self.other.is_some() && !menu && !self.settings && self.many.is_none() && !self.peek && self.asking.is_none() {
             let press = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
             if press.is_some_and(|p| self.areas[self.side ^ 1].contains(p)) {
                 self.flip();
                 self.active = self.side;
             }
         }
-        if !menu && self.edit.is_none() && !self.settings {
+        if !menu && self.edit.is_none() && !self.settings && self.many.is_none() {
             self.keys(&ctx, typing);
         }
         for _ in 0..2 {
@@ -2355,6 +2584,8 @@ impl eframe::App for App {
         self.toast(ui, main, &k);
         busy |= self.drops(ui, full, &k);
         self.options(&ctx, &k);
+        self.many_box(&ctx, &k);
+        self.progress(ui, main, &k);
         busy |= self.peek(ui, full, &k, dt);
         if busy {
             ctx.request_repaint();
@@ -2371,6 +2602,11 @@ impl eframe::App for App {
 
 fn main() {
     let has = |s: &str| std::env::args().any(|a| a == s);
+    // ほかのアプリの右クリック項目を出すだけの、小さなプロセス
+    if has("--menu") {
+        let mut n = std::env::args().skip(2).filter_map(|a| a.parse().ok());
+        return menu::child(n.next().unwrap_or(0), n.next().unwrap_or(0));
+    }
     if has("--give-back") {
         claim::give_back();
         return;
@@ -2403,6 +2639,7 @@ fn main() {
         // 透かすせいかもしれないので、次は透かさずに開く
         conf::no_glass();
     }
+    select::stop();
     // 窓を閉じても、コピーなどが途中なら最後まで終わらせる（進み具合の窓はWindowsが出している）
     while ops::busy() {
         std::thread::sleep(Duration::from_millis(100));

@@ -15,6 +15,8 @@ pub enum Job {
     Copy { items: Vec<PathBuf>, to: PathBuf },
     Move { items: Vec<PathBuf>, to: PathBuf },
     Rename { item: PathBuf, name: String },
+    /// まとめて名前を変える。(今の場所, 新しい名前)
+    Many { items: Vec<(PathBuf, String)> },
     /// 新しいフォルダー
     Make { dir: PathBuf, name: String },
     Trash { items: Vec<PathBuf> },
@@ -27,6 +29,9 @@ pub enum Kind {
     Rename,
     Make,
     Trash,
+    /// zipにまとめた、展開した
+    Pack,
+    Unpack,
 }
 /// 終わったこと。元に戻すときに使う。(前の場所, 今の場所)
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +47,8 @@ pub struct Report {
     /// できあがったものの場所。終わったあとに選んでおく
     pub made: Vec<PathBuf>,
     pub error: Option<String>,
+    /// 本人がやめたので、何も言わない
+    pub quiet: bool,
 }
 
 static BUSY: AtomicUsize = AtomicUsize::new(0);
@@ -51,9 +58,12 @@ pub fn busy() -> bool {
 }
 /// 別のスレッドで仕事をして、終わったら知らせる
 pub fn start(job: Job, owner: isize, done: impl FnOnce(Report) + Send + 'static) {
+    work(move || run(job, owner, false), done);
+}
+pub fn work(f: impl FnOnce() -> Report + Send + 'static, done: impl FnOnce(Report) + Send + 'static) {
     BUSY.fetch_add(1, SeqCst);
     std::thread::spawn(move || {
-        let r = run(job, owner, false);
+        let r = f();
         BUSY.fetch_sub(1, SeqCst);
         done(r);
     });
@@ -114,6 +124,37 @@ fn exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
 }
 
+/// まとめて変えるときの手順。入れ替えになるときは、いったん仮の名前にしてから変える
+fn steps(items: &[(PathBuf, String)]) -> Vec<Vec<(PathBuf, String)>> {
+    let low = |p: &Path| p.to_string_lossy().to_lowercase();
+    let old: std::collections::HashSet<String> = items.iter().map(|(p, _)| low(p)).collect();
+    if !items.iter().any(|(p, n)| { let t = p.with_file_name(n); !same(&t, p) && old.contains(&low(&t)) }) {
+        return vec![items.to_vec()];
+    }
+    let tmp = |i: usize| format!("~suisui-{}-{i}", std::process::id());
+    vec![
+        items.iter().enumerate().map(|(i, (p, _))| (p.clone(), tmp(i))).collect(),
+        items.iter().enumerate().map(|(i, (p, n))| (p.with_file_name(tmp(i)), n.clone())).collect(),
+    ]
+}
+/// だめな行と、その理由。1つでもあれば何もしない
+pub fn many_bad(items: &[(PathBuf, String)]) -> Option<(usize, String)> {
+    let low = |p: &Path| p.to_string_lossy().to_lowercase();
+    let old: std::collections::HashSet<String> = items.iter().map(|(p, _)| low(p)).collect();
+    let mut new = std::collections::HashSet::new();
+    for (i, (p, n)) in items.iter().enumerate() {
+        let to = p.with_file_name(n);
+        if let Some(w) = bad_name(n) {
+            return Some((i, w.into()));
+        } else if !new.insert(low(&to)) {
+            return Some((i, format!("「{n}」が2つできてしまいます")));
+        } else if !old.contains(&low(&to)) && exists(&to) {
+            return Some((i, format!("「{n}」はもうあります")));
+        }
+    }
+    None
+}
+
 /// 頼む前の確認。だめなら何もしない
 fn check(job: &Job) -> Result<(), String> {
     let there = |items: &[PathBuf]| match items.iter().find(|p| !exists(p)) {
@@ -154,6 +195,11 @@ fn check(job: &Job) -> Result<(), String> {
             }
             Ok(())
         }
+        Job::Many { items } => {
+            there(&items.iter().map(|i| i.0.clone()).collect::<Vec<_>>())?;
+            items.iter().try_for_each(|i| guard(&i.0))?;
+            many_bad(items).map_or(Ok(()), |b| Err(b.1))
+        }
         Job::Make { dir, name } => match bad_name(name) {
             Some(w) => Err(w.into()),
             None if exists(&dir.join(name)) => Err(format!("「{name}」はもうあります")),
@@ -161,7 +207,7 @@ fn check(job: &Job) -> Result<(), String> {
         },
         Job::Undo(d) => {
             let gone = d.pairs.iter().any(|(_, now)| !exists(now));
-            let taken = matches!(d.kind, Kind::Move | Kind::Rename | Kind::Trash) && d.pairs.iter().any(|(old, now)| exists(old) && !same(old, now));
+            let taken = matches!(d.kind, Kind::Move | Kind::Rename | Kind::Trash) && d.pairs.iter().any(|(old, now)| exists(old) && !same(old, now) && !(d.kind == Kind::Rename && d.pairs.iter().any(|p| same(&p.1, old))));
             let lost = matches!(d.kind, Kind::Move | Kind::Rename | Kind::Trash) && d.pairs.iter().any(|(old, _)| !old.parent().is_some_and(Path::is_dir));
             if gone {
                 Err("そのあとで動かされたか消されたので、元に戻せません".into())
@@ -182,6 +228,12 @@ pub fn run(job: Job, owner: isize, quiet: bool) -> Report {
     if let Job::Move { items, to } = &mut job {
         // もうそこにあるものは、動かさなくてよい
         items.retain(|p| !p.parent().is_some_and(|d| same(d, to)));
+        if items.is_empty() {
+            return Report::default();
+        }
+    }
+    if let Job::Many { items } = &mut job {
+        items.retain(|(p, n)| p.file_name().is_some_and(|o| o.to_string_lossy() != *n));
         if items.is_empty() {
             return Report::default();
         }
@@ -321,18 +373,19 @@ mod os {
 
     pub fn run(job: Job, owner: isize, quiet: bool) -> Report {
         let _com = Com::new();
-        let r = if let Job::Undo(d) = &job { undo(d, owner, quiet) } else { ask(&job, owner, quiet) };
+        let r = match &job {
+            Job::Undo(d) => undo(d, owner, quiet),
+            Job::Many { items } => many(items, owner, quiet),
+            _ => ask(&job, owner, quiet),
+        };
         r.unwrap_or_else(|e| Report { error: Some(format!("できませんでした（{}）", e.message())), ..Default::default() })
     }
 
     fn undo(d: &Done, owner: isize, quiet: bool) -> Result<Report> {
         match d.kind {
             // 写したものや作ったものは、消さずにごみ箱へ
-            Kind::Copy | Kind::Make => ask(&Job::Trash { items: d.pairs.iter().map(|p| p.1.clone()).collect() }, owner, quiet),
-            Kind::Rename => {
-                let (old, now) = &d.pairs[0];
-                ask(&Job::Rename { item: now.clone(), name: old.file_name().unwrap_or_default().to_string_lossy().into() }, owner, quiet)
-            }
+            Kind::Copy | Kind::Make | Kind::Pack | Kind::Unpack => ask(&Job::Trash { items: d.pairs.iter().map(|p| p.1.clone()).collect() }, owner, quiet),
+            Kind::Rename => many(&d.pairs.iter().map(|(old, now)| (now.clone(), old.file_name().unwrap_or_default().to_string_lossy().into_owned())).collect::<Vec<_>>(), owner, quiet),
             Kind::Move => unsafe {
                 let (op, log) = start(owner, quiet)?;
                 for (old, now) in &d.pairs {
@@ -344,6 +397,34 @@ mod os {
             },
             Kind::Trash => restore(d),
         }
+    }
+
+    fn many(items: &[(PathBuf, String)], owner: isize, quiet: bool) -> Result<Report> {
+        // 今どこにあるかを、1つずつ追いかける
+        let mut now: Vec<(PathBuf, PathBuf)> = items.iter().map(|(p, _)| (p.clone(), p.clone())).collect();
+        let mut error = None;
+        for s in steps(items) {
+            let r = unsafe {
+                let (op, log) = start(owner, quiet)?;
+                for (p, n) in &s {
+                    op.RenameItem(&item(p)?, &HSTRING::from(n), None)?;
+                }
+                let hr = op.PerformOperations();
+                finish(hr, &log, Kind::Rename, s.len())
+            };
+            let did = r.done.map(|d| d.pairs).unwrap_or_default();
+            for (i, (p, _)) in s.iter().enumerate() {
+                if let Some(d) = did.iter().find(|d| same(&d.0, p)) {
+                    now[i].1 = d.1.clone();
+                }
+            }
+            if did.len() < s.len() {
+                error = Some(r.error.unwrap_or("一部の名前を変えられませんでした。Ctrl+Zで、変わった分を戻せます".into()));
+                break;
+            }
+        }
+        now.retain(|(old, now)| old != now);
+        Ok(Report { made: now.iter().map(|p| p.1.clone()).collect(), done: (!now.is_empty()).then_some(Done { kind: Kind::Rename, pairs: now }), error, ..Default::default() })
     }
 
     unsafe fn start(owner: isize, quiet: bool) -> Result<(IFileOperation, Rc<RefCell<Log>>)> {
@@ -393,7 +474,7 @@ mod os {
                     }
                     (Kind::Trash, items.len())
                 }
-                Job::Undo(_) => unreachable!(),
+                Job::Undo(_) | Job::Many { .. } => unreachable!(),
             };
             // 頼む前からあったもの。同じ場所にできたなら、置き換えたか混ざったということ
             let before: Vec<PathBuf> = match job {
@@ -437,7 +518,7 @@ mod os {
             // 本人がやめたときは、何も言わない
             hr.err().filter(|e| pairs.len() < n && !matches!(e.code().0 as u32, 0x8027_0000 | 0x8000_4004 | 0x8007_04c7)).map(|e| format!("できませんでした（{}）", e.message()))
         };
-        Report { made: pairs.iter().map(|p| p.1.clone()).collect(), done: (!pairs.is_empty()).then_some(Done { kind, pairs }), mixed: 0, error }
+        Report { made: pairs.iter().map(|p| p.1.clone()).collect(), done: (!pairs.is_empty()).then_some(Done { kind, pairs }), mixed: 0, error, quiet: false }
     }
 
     /// ごみ箱から戻す。ごみ箱の「元に戻す」と同じことを頼む
@@ -473,7 +554,7 @@ mod os {
             }
             let made: Vec<_> = d.pairs.iter().map(|p| p.0.clone()).filter(|p| exists(p)).collect();
             let error = (made.len() < d.pairs.len()).then(|| "ごみ箱から戻せなかったものがあります。ごみ箱を確かめてください".to_string());
-            Ok(Report { done: None, mixed: 0, made, error })
+            Ok(Report { made, error, ..Default::default() })
         }
     }
 }
@@ -500,13 +581,24 @@ mod os {
         let bin = PathBuf::from("/tmp/suisui-bin");
         let _ = std::fs::create_dir_all(&bin);
         let free = |dir: &Path, p: &Path| dir.join(free_name(dir, &p.file_name().unwrap().to_string_lossy()));
+        let many = |items: &[(PathBuf, String)]| {
+            for s in steps(items) {
+                for (p, n) in s {
+                    std::fs::rename(&p, p.with_file_name(n)).unwrap();
+                }
+            }
+            let pairs: Vec<_> = items.iter().map(|(p, n)| (p.clone(), p.with_file_name(n))).collect();
+            Report { made: pairs.iter().map(|p| p.1.clone()).collect(), done: Some(Done { kind: Kind::Rename, pairs }), ..Default::default() }
+        };
         let (kind, list): (Kind, Vec<(PathBuf, PathBuf)>) = match job {
+            Job::Many { items } => return many(&items),
+            Job::Undo(d) if d.kind == Kind::Rename => return many(&d.pairs.iter().map(|p| (p.1.clone(), p.0.file_name().unwrap().to_string_lossy().into_owned())).collect::<Vec<_>>()),
             Job::Copy { items, to } => (Kind::Copy, items.iter().map(|p| (p.clone(), free(&to, p))).collect()),
             Job::Move { items, to } => (Kind::Move, items.iter().map(|p| (p.clone(), free(&to, p))).collect()),
             Job::Rename { item, name } => (Kind::Rename, vec![(item.clone(), item.with_file_name(name))]),
             Job::Trash { items } => (Kind::Trash, items.iter().map(|p| (p.clone(), free(&bin, p))).collect()),
             Job::Make { dir, name } => (Kind::Make, vec![(dir.join(&name), dir.join(&name))]),
-            Job::Undo(d) if matches!(d.kind, Kind::Copy | Kind::Make) => (Kind::Trash, d.pairs.iter().map(|p| (p.1.clone(), free(&bin, &p.1))).collect()),
+            Job::Undo(d) if matches!(d.kind, Kind::Copy | Kind::Make | Kind::Pack | Kind::Unpack) => (Kind::Trash, d.pairs.iter().map(|p| (p.1.clone(), free(&bin, &p.1))).collect()),
             Job::Undo(d) => (d.kind, d.pairs.iter().map(|p| (p.1.clone(), p.0.clone())).collect()),
         };
         for (a, b) in &list {
@@ -519,7 +611,7 @@ mod os {
                 return Report { error: Some(e.to_string()), ..Default::default() };
             }
         }
-        Report { made: if kind == Kind::Trash { vec![] } else { list.iter().map(|p| p.1.clone()).collect() }, done: Some(Done { kind, pairs: list }), mixed: 0, error: None }
+        Report { made: if kind == Kind::Trash { vec![] } else { list.iter().map(|p| p.1.clone()).collect() }, done: Some(Done { kind, pairs: list }), ..Default::default() }
     }
 }
 
@@ -623,6 +715,29 @@ mod tests {
         // 大文字と小文字だけ変える
         assert!(go(Job::Rename { item: d.p("a/2.txt"), name: "2.TXT".into() }).error.is_none());
         assert!(fs::read_dir(d.p("a")).unwrap().flatten().any(|e| e.file_name() == "2.TXT"));
+    }
+    #[test]
+    fn rename_many_and_undo() {
+        let d = Place::new("many");
+        for (n, s) in [("1.png", "一"), ("3.png", "三"), ("x.png", "エ")] {
+            fs::write(d.p("b").join(n), s).unwrap();
+        }
+        let list = |v: &[(&str, &str)]| Job::Many { items: v.iter().map(|(a, b)| (d.p("b").join(a), b.to_string())).collect() };
+        // 重なるなら、何も変えない
+        assert!(go(list(&[("1.png", "5.png"), ("3.png", "5.PNG")])).error.is_some());
+        assert!(go(list(&[("1.png", "5.png"), ("3.png", "x.png")])).error.is_some());
+        assert_eq!((d.read("b/1.png"), d.read("b/3.png")), ("一".into(), "三".into()));
+        // 入れ替えと、ずらすのを一度に
+        let r = go(list(&[("1.png", "3.png"), ("3.png", "1.png"), ("x.png", "4.png")]));
+        assert!(r.error.is_none());
+        assert_eq!((d.read("b/3.png"), d.read("b/1.png"), d.read("b/4.png")), ("一".into(), "三".into(), "エ".into()));
+        assert_eq!(fs::read_dir(d.p("b")).unwrap().count(), 3);
+        assert!(go(Job::Undo(r.done.unwrap())).error.is_none());
+        assert_eq!((d.read("b/1.png"), d.read("b/3.png"), d.read("b/x.png")), ("一".into(), "三".into(), "エ".into()));
+        // ただ変えるだけ
+        let r = go(list(&[("1.png", "絵_01.png"), ("3.png", "絵_02.png"), ("x.png", "x.png")]));
+        assert_eq!(r.made.len(), 2);
+        assert_eq!((d.read("b/絵_01.png"), d.read("b/絵_02.png")), ("一".into(), "三".into()));
     }
     #[test]
     fn new_folder() {
