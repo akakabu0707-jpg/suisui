@@ -1,0 +1,25 @@
+[package]
+name = "suisui"
+version = "0.1.0"
+edition = "2021"
+description = "すいすい - 軽くて滑らかな、見る・探す・開くだけのファイラー"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "x11"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+encoding_rs = "0.8"
+memmap2 = "0.9"
+dirs = "6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Diagnostics_Debug", "Win32_System_Com", "Win32_System_Time"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 1
