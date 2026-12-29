@@ -1,10 +1,13 @@
 //! 覚えておく設定。フォルダーごとの見せ方、絵の大きさ、色。
 use std::collections::HashMap;
+use crate::files::Sort;
 use std::path::{Path, PathBuf};
 
 pub struct Conf {
     /// 絵で並べるかどうかを、自分で決めたフォルダー
     pub grid: HashMap<PathBuf, bool>,
+    /// 並べ方を自分で決めたフォルダー。(何の順、逆順か、日時に「ここに来た日」を使うか)
+    pub order: HashMap<PathBuf, (Sort, bool, bool)>,
     /// 左に留めたフォルダー
     pub pins: Vec<PathBuf>,
     /// 連番を1枚ずつ見せるフォルダー
@@ -15,6 +18,9 @@ pub struct Conf {
     pub dark: Option<bool>,
     /// 左と上を透かす
     pub glass: bool,
+}
+pub fn downloads(d: &Path) -> bool {
+    dirs::download_dir().is_some_and(|p| p == d)
 }
 fn file() -> Option<PathBuf> {
     Some(dirs::data_local_dir()?.join("Suisui").join("settings.txt"))
@@ -54,11 +60,18 @@ impl Conf {
         Conf::read(&file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default())
     }
     fn read(s: &str) -> Conf {
-        let mut c = Conf { grid: HashMap::new(), pins: vec![], flat: vec![], fps: 24.0, tile: 148.0, dark: None, glass: true };
+        let mut c = Conf { grid: HashMap::new(), order: HashMap::new(), pins: vec![], flat: vec![], fps: 24.0, tile: 148.0, dark: None, glass: true };
         for l in s.lines() {
             match l.split_once('=') {
                 Some(("grid", p)) => drop(c.grid.insert(p.into(), true)),
                 Some(("list", p)) => drop(c.grid.insert(p.into(), false)),
+                Some(("sort", v)) => {
+                    // 「td+」のあとに場所。n/t/s、逆順ならd、来た日ならb
+                    if let Some((o, p)) = v.split_once('+') {
+                        let by = if o.starts_with('t') { Sort::Time } else if o.starts_with('s') { Sort::Size } else { Sort::Name };
+                        c.order.insert(p.into(), (by, o.contains('d'), o.contains('b')));
+                    }
+                }
                 Some(("flat", p)) => c.flat.push(p.into()),
                 Some(("fps", v)) => c.fps = v.parse().ok().filter(|v: &f32| v.is_finite()).unwrap_or(24.0).clamp(1.0, 120.0),
                 Some(("pin", p)) => c.pins.push(p.into()),
@@ -81,6 +94,12 @@ impl Conf {
         s += &format!("fps={}\n", self.fps);
         self.flat.iter().for_each(|p| s += &format!("flat={}\n", p.display()));
         self.pins.iter().for_each(|p| s += &format!("pin={}\n", p.display()));
+        let mut o: Vec<_> = self.order.iter().collect();
+        o.sort_by_key(|x| x.0);
+        for (p, (by, down, born)) in o {
+            let by = match by { Sort::Name => "n", Sort::Time => "t", Sort::Size => "s" };
+            s += &format!("sort={by}{}{}+{}\n", if *down { "d" } else { "" }, if *born { "b" } else { "" }, p.display());
+        }
         let mut v: Vec<_> = self.grid.iter().collect();
         v.sort();
         v.iter().for_each(|(p, g)| s += &format!("{}={}\n", if **g { "grid" } else { "list" }, p.display()));
@@ -91,12 +110,19 @@ impl Conf {
         if self.grid.len() > 500 {
             self.grid.retain(|p, _| p.is_dir());
         }
+        if self.order.len() > 500 {
+            self.order.retain(|p, _| p.is_dir());
+        }
         let Some(f) = file() else { return };
         let _ = std::fs::create_dir_all(f.parent().unwrap_or(Path::new(".")));
         let new = f.with_extension("new");
         if std::fs::write(&new, self.text()).is_ok() {
             let _ = std::fs::rename(new, f);
         }
+    }
+    /// 決めていなければ名前の順。ダウンロードだけは、新しくダウンロードした順
+    pub fn order(&self, d: &Path) -> (Sort, bool, bool) {
+        self.order.get(d).copied().unwrap_or(if downloads(d) { (Sort::Time, true, true) } else { (Sort::Name, false, false) })
     }
     /// 決めていなければ、写真とビデオの中だけ絵で並べる
     pub fn grid(&self, d: &Path) -> bool {
@@ -112,6 +138,9 @@ mod tests {
         assert_eq!((c.tile, c.dark), (288.0, Some(true)));
         c.tile = 120.0;
         assert_eq!(Conf::read(&c.text()).pins, [Path::new("/z"), Path::new("/a")]);
+        c.order.insert("/x+y=z".into(), (Sort::Time, true, true));
+        assert_eq!(Conf::read(&c.text()).order(Path::new("/x+y=z")), (Sort::Time, true, true));
+        assert_eq!(c.order(Path::new("/c")), (Sort::Name, false, false));
         assert!(Conf::read(&c.text()).glass);
         c.glass = false;
         assert!(!Conf::read(&c.text()).glass);

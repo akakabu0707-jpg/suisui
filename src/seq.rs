@@ -70,6 +70,7 @@ pub fn group(items: Vec<Entry>) -> Vec<Entry> {
             cloud: v.iter().any(|(_, i)| items[*i].cloud),
             size: v.iter().map(|(_, i)| items[*i].size).sum(),
             time: v.iter().filter_map(|(_, i)| items[*i].time).max(),
+            born: v.iter().filter_map(|(_, i)| items[*i].born).max(),
             seq: Some(Arc::new(Seq { files: v.iter().map(|(n, i)| (*n, items[*i].path.clone())).collect(), gaps, wide })),
         });
         gone.extend(v.iter().map(|x| x.1));
@@ -214,7 +215,7 @@ pub fn open(p: &Path) -> Option<image::DynamicImage> {
 mod tests {
     use super::*;
     fn e(n: &str) -> Entry {
-        Entry { name: n.into(), key: n.into(), path: n.into(), place: None, dir: false, hidden: false, cloud: false, size: 10, time: None, seq: None }
+        Entry { name: n.into(), key: n.into(), path: n.into(), place: None, dir: false, hidden: false, cloud: false, size: 10, time: None, born: None, seq: None }
     }
     #[test]
     fn groups() {
