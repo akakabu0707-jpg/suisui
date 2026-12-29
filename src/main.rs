@@ -89,7 +89,7 @@ halves! {
     next: Vec<PathBuf>, name_next: bool, quiet: bool, stale: bool, watched: Arc<std::sync::Mutex<PathBuf>>,
     tabs: Vec<Tab>, tab: usize, grid: bool, cols: usize, cell: Vec2, pill_x: Spring,
     dir: PathBuf, items: Vec<Entry>, view: Vec<u32>, pick: Option<usize>, pill: Spring, glow: Spring, scroll: Spring,
-    enter: f32, way: f32, back: Vec<Spot>, ahead: Vec<Spot>, restore: Option<Spot>, by: Sort, down: bool,
+    enter: f32, way: f32, back: Vec<Spot>, ahead: Vec<Spot>, restore: Option<Spot>, by: Sort, down: bool, born: bool,
     list_gen: Gen, asked: Option<(u64, Instant)>, took: Duration, error: Option<String>,
     query: String, focus_query: bool, deep: bool, deep_gen: Gen, deep_now: Option<(u64, bool, bool)>, kept: Vec<Entry>, rows: Rect,
     weigh: Option<bool>, weigh_gen: Gen,
@@ -172,6 +172,8 @@ struct App {
     /// 読み込みが終わったら、ここへ戻す
     restore: Option<Spot>,
     by: Sort,
+    /// 日時の列に「ここに来た日」を出すか
+    born: bool,
     down: bool,
     hidden: bool,
     list_gen: Gen,
@@ -366,6 +368,7 @@ impl App {
             ahead: vec![],
             restore: None,
             by: Sort::Name,
+            born: false,
             down: false,
             hidden: false,
             list_gen: Gen::default(),
@@ -417,7 +420,8 @@ impl App {
     fn ask(&mut self, dir: PathBuf) {
         let g = self.list_gen.next();
         self.asked = Some((g, Instant::now()));
-        files::list(dir, self.by, self.down, self.list_gen.clone(), g, self.tx.clone(), self.wake.clone());
+        let order = self.conf.order(&dir);
+        files::list(dir, order, self.list_gen.clone(), g, self.tx.clone(), self.wake.clone());
     }
     fn here(&self) -> Spot {
         Spot { dir: self.dir.clone(), pick: self.picked().map(|e| e.path.clone()), scroll: self.scroll.to }
@@ -794,7 +798,7 @@ impl App {
             tabs: vec![Tab { dir: self.dir.clone(), back: vec![], ahead: vec![], spot: None }], tab: 0,
             grid: self.conf.grid(&dir), cols: 1, cell: vec2(1.0, ROW), pill_x: Spring::default(),
             dir: self.dir.clone(), items: vec![], view: vec![], pick: None, pill: Spring::default(), glow: Spring::default(), scroll: Spring::default(),
-            enter: 0.0, way: 0.0, back: vec![], ahead: vec![], restore: None, by: self.by, down: self.down,
+            enter: 0.0, way: 0.0, back: vec![], ahead: vec![], restore: None, by: self.by, down: self.down, born: self.born,
             list_gen: Gen::default(), asked: None, took: Duration::ZERO, error: None,
             query: String::new(), focus_query: false, deep: false, deep_gen: Gen::default(), deep_now: None, kept: vec![], rows: Rect::ZERO,
             weigh: None, weigh_gen: Gen::default(),
@@ -894,14 +898,20 @@ impl App {
         }
         self.resort();
     }
+    /// 並べ方を、このフォルダーのものとして覚える
+    fn keep_order(&mut self) {
+        self.conf.order.insert(self.dir.clone(), (self.by, self.down, self.born));
+        self.conf.save();
+        self.resort();
+    }
     fn resort(&mut self) {
         let keep = self.picked().map(|e| e.path.clone());
         if self.weigh.is_some() {
             self.items.sort_by(|a, b| b.size.cmp(&a.size));
             return self.filter(keep);
         }
-        files::sort(&mut self.items, self.by, self.down);
-        files::sort(&mut self.kept, self.by, self.down);
+        files::sort(&mut self.items, self.by, self.down, self.born);
+        files::sort(&mut self.kept, self.by, self.down, self.born);
         self.filter(keep);
     }
 
@@ -1047,6 +1057,8 @@ impl App {
                     self.took = took;
                     let moved = dir != self.dir;
                     let quiet = std::mem::take(&mut self.quiet) && !moved;
+                    // 並べ方は、フォルダーごとに決まっている
+                    (self.by, self.down, self.born) = self.conf.order(&dir);
                     if moved {
                         self.edit = None;
                         self.marks.clear();
@@ -1075,7 +1087,7 @@ impl App {
                         }
                     }
                     // 読み込んでいる間に並べ方が変わっていても合うように
-                    files::sort(&mut self.items, self.by, self.down);
+                    files::sort(&mut self.items, self.by, self.down, self.born);
                     if self.weigh.is_some() {
                         self.weigh_now();
                     }
@@ -1109,7 +1121,7 @@ impl App {
                     let keep = self.picked().map(|e| e.path.clone());
                     self.items.extend(items);
                     if done {
-                        files::sort(&mut self.items, self.by, self.down);
+                        files::sort(&mut self.items, self.by, self.down, self.born);
                     }
                     // まだ動かしていなければ、いつも一番上を選んでおく
                     let first = matches!(self.pick, None | Some(0));
@@ -1609,7 +1621,7 @@ impl App {
         let y = r.center().y;
         for (s, name, rr, al) in [
             (Sort::Name, "名前", Rect::from_min_max(pos2(r.left() + 52.0, r.top()), pos2(date - 10.0, r.bottom())), Align2::LEFT_CENTER),
-            (Sort::Time, "更新日時", Rect::from_min_max(pos2(date, r.top()), pos2(date + 130.0, r.bottom())), Align2::LEFT_CENTER),
+            (Sort::Time, if !self.born { "更新日時" } else if conf::downloads(&self.dir) { "ダウンロード日時" } else { "追加日時" }, Rect::from_min_max(pos2(date, r.top()), pos2(date + 130.0, r.bottom())), Align2::LEFT_CENTER),
             (Sort::Size, "大きさ", Rect::from_min_max(pos2(date + 135.0, r.top()), pos2(size, r.bottom())), Align2::RIGHT_CENTER),
         ] {
             let rr = if Self::slim(r) && s == Sort::Size { Rect::from_min_max(pos2(date, r.top()), pos2(size, r.bottom())) } else { rr };
@@ -1633,7 +1645,27 @@ impl App {
                 }
                 self.down = if on { !self.down } else { s != Sort::Name };
                 self.by = s;
-                self.resort();
+                self.keep_order();
+            }
+            if s == Sort::Time {
+                // 右クリックで、どちらの日時を見るかを選べる
+                let mut pick = None;
+                resp.context_menu(|ui| {
+                    ui.set_min_width(190.0);
+                    for (b, t) in [(false, "更新した日時"), (true, if conf::downloads(&self.dir) { "ダウンロードした日時" } else { "ここに追加した日時" })] {
+                        if ui.selectable_label(self.born == b, t).clicked() {
+                            pick = Some(b);
+                            ui.close();
+                        }
+                    }
+                });
+                if let Some(b) = pick {
+                    if self.weigh.is_some() {
+                        self.weigh();
+                    }
+                    (self.by, self.down, self.born) = (Sort::Time, true, b);
+                    self.keep_order();
+                }
             }
         }
         ui.painter().hline(r.left() + 16.0..=r.right() - 16.0, r.bottom(), Stroke::new(1.0, k.line));
@@ -1818,7 +1850,7 @@ impl App {
             job.wrap = egui::text::TextWrapping::truncate_at_width((date - 14.0 - r.left() - 52.0).max(20.0));
             let g = q.layout_job(job);
             q.with_clip_rect(name.intersect(r)).galley(pos2(r.left() + 52.0 + dx, y - g.size().y / 2.0), g, k.text);
-            if let Some(t) = e.time.filter(|_| !Self::slim(r)) {
+            if let Some(t) = if self.born { e.born } else { e.time }.filter(|_| !Self::slim(r)) {
                 q.text(pos2(date + dx, y), Align2::LEFT_CENTER, sys::when(t, now), plain(13.0), k.soft);
             }
             if !e.dir || self.weigh.is_some() {

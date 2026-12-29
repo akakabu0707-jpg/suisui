@@ -22,6 +22,8 @@ pub struct Entry {
     pub cloud: bool,
     pub size: u64,
     pub time: Option<SystemTime>,
+    /// このフォルダーに来た日時（ダウンロードした、コピーした）
+    pub born: Option<SystemTime>,
     /// 連番の画像をまとめたもの
     pub seq: Option<Arc<crate::seq::Seq>>,
 }
@@ -131,15 +133,19 @@ pub fn natural(a: &str, b: &str) -> Ordering {
     (a.len() - i).cmp(&(b.len() - j))
 }
 
-pub fn sort(v: &mut [Entry], by: Sort, down: bool) {
+/// born: 日時として、更新した日ではなく、ここに来た日を使う
+pub fn sort(v: &mut [Entry], by: Sort, down: bool, born: bool) {
+    // 来た順では、フォルダーも分けずに混ぜる（展開したものが、zipのとなりに来るように）
+    let mix = born && by == Sort::Time;
     v.sort_unstable_by(|a, b| {
         let name = || natural(&a.key, &b.key).then_with(|| a.name.cmp(&b.name));
         let o = match by {
             Sort::Name => name(),
+            Sort::Time if born => a.born.cmp(&b.born),
             Sort::Time => a.time.cmp(&b.time),
             Sort::Size => a.size.cmp(&b.size),
         };
-        b.dir.cmp(&a.dir).then(if down { o.reverse() } else { o }).then_with(name)
+        if mix { std::cmp::Ordering::Equal } else { b.dir.cmp(&a.dir) }.then(if down { o.reverse() } else { o }).then_with(name)
     });
 }
 
@@ -157,7 +163,8 @@ fn entry(e: &std::fs::DirEntry) -> Entry {
         hidden: f.hidden,
         cloud: f.cloud,
         size: if dir { 0 } else { meta.as_ref().map_or(0, |m| m.len()) },
-        time: meta.and_then(|m| m.modified().ok()),
+        time: meta.as_ref().and_then(|m| m.modified().ok()),
+        born: meta.and_then(|m| m.created().ok()),
         seq: None,
         path,
     }
@@ -173,7 +180,7 @@ fn say(e: &std::io::Error) -> String {
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
-pub fn list(dir: PathBuf, by: Sort, down: bool, gen: Gen, g: u64, tx: Sender<Msg>, wake: Wake) {
+pub fn list(dir: PathBuf, (by, down, born): (Sort, bool, bool), gen: Gen, g: u64, tx: Sender<Msg>, wake: Wake) {
     std::thread::spawn(move || {
         let t = Instant::now();
         let result = std::fs::read_dir(&dir).map_err(|e| say(&e)).map(|it| {
@@ -184,7 +191,7 @@ pub fn list(dir: PathBuf, by: Sort, down: bool, gen: Gen, g: u64, tx: Sender<Msg
                 }
                 v.push(entry(&e));
             }
-            sort(&mut v, by, down);
+            sort(&mut v, by, down, born);
             v
         });
         if gen.is(g) {
@@ -399,5 +406,32 @@ mod tests {
         assert_eq!(size(1536), "1.5 KB");
         assert_eq!(size(1024 * 1023), "1.0 MB");
         assert_eq!(commas(1234567), "1,234,567");
+    }
+}
+
+#[cfg(test)]
+mod order {
+    use super::*;
+    /// 更新した日が古くても、あとから来たものが上。フォルダーも混ざる
+    #[test]
+    fn newest_arrival_first() {
+        let d = std::env::temp_dir().join("suisui-order");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(40));
+        std::fs::write(d.join("a.txt"), "x").unwrap();
+        wait();
+        std::fs::create_dir(d.join("b")).unwrap();
+        wait();
+        let f = std::fs::File::create(d.join("c.zip")).unwrap();
+        f.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
+        drop(f);
+        let mut v: Vec<Entry> = std::fs::read_dir(&d).unwrap().map(|e| entry(&e.unwrap())).collect();
+        let names = |v: &[Entry]| v.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        sort(&mut v, Sort::Time, true, true);
+        assert_eq!(names(&v), ["c.zip", "b", "a.txt"]);
+        sort(&mut v, Sort::Time, true, false);
+        assert_eq!(names(&v), ["b", "a.txt", "c.zip"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

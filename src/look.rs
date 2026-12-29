@@ -116,7 +116,7 @@ pub fn kind(ext: &str) -> (Color32, &'static str) {
         "mp3" | "wav" | "ogg" | "flac" | "m4a" => (c(0x9a6be0), "音声"),
         "blend" | "blend1" | "fbx" | "obj" | "glb" | "gltf" | "stl" => (c(0xe8792b), "3D"),
         "exe" | "msi" | "bat" | "cmd" | "lnk" | "ps1" => (c(0x64808c), "プログラム"),
-        "zip" | "7z" | "rar" | "gz" | "tar" => (c(0xb08a3c), "圧縮"),
+        "zip" | "7z" | "rar" | "gz" | "tar" | "tgz" | "xz" | "bz2" | "zst" => (c(0xe8803a), "圧縮"),
         "pdf" => (c(0xd8483e), "PDF"),
         "doc" | "docx" | "txt" | "md" | "rtf" => (c(0x3b82d6), "文書"),
         "xls" | "xlsx" | "csv" => (c(0x2f9e58), "表"),
@@ -126,7 +126,30 @@ pub fn kind(ext: &str) -> (Color32, &'static str) {
     }
 }
 
+/// 圧縮ファイル。書類やフォルダーと見まちがえないように、ファスナーの付いた箱にする
+fn packed(p: &egui::Painter, at: Pos2, s: f32) {
+    let r = Rect::from_center_size(at, vec2(s * 0.86, s * 0.9));
+    let one = (s * 0.075).max(1.5);
+    p.rect_filled(r, s * 0.14, c(0xe8803a));
+    // ふたの部分を明るく
+    p.rect_filled(r.with_max_y(r.top() + s * 0.24), egui::CornerRadius { nw: (s * 0.14) as u8, ne: (s * 0.14) as u8, sw: 0, se: 0 }, c(0xf6a764));
+    // ファスナーの歯。左右交互に
+    let n = 5;
+    let step = r.height() * 0.56 / n as f32;
+    for i in 0..n {
+        let y = r.top() + (i as f32 + 0.5) * step;
+        let x = at.x + if i % 2 == 0 { -one * 0.95 } else { one * 0.95 };
+        p.rect_filled(Rect::from_center_size(pos2(x, y), vec2(one * 1.9, step * 0.62)), 0.0, Color32::WHITE);
+    }
+    // つまみ
+    let t = Rect::from_center_size(pos2(at.x, r.top() + r.height() * 0.73), vec2(s * 0.24, s * 0.28));
+    p.rect_filled(t, s * 0.06, Color32::WHITE);
+    p.rect_filled(Rect::from_center_size(t.center() + vec2(0.0, s * 0.04), vec2(s * 0.09, s * 0.1)), s * 0.02, c(0xe8803a));
+}
 pub fn sheet(p: &egui::Painter, at: Pos2, s: f32, ext: &str, k: &Colors) {
+    if crate::pack::can_open(ext) {
+        return packed(p, at, s);
+    }
     let r = Rect::from_center_size(at, vec2(s * 0.74, s * 0.94));
     let cut = s * 0.24;
     let pts = vec![r.left_top(), pos2(r.right() - cut, r.top()), pos2(r.right(), r.top() + cut), r.right_bottom(), r.left_bottom()];
